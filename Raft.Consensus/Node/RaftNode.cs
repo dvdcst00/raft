@@ -7,8 +7,8 @@ namespace Raft.Consensus.Node;
 
 /// <summary>
 /// One Raft server, implemented as a pure state machine: it owns no threads, opens no sockets and
-/// reads no clock. You drive it by calling <see cref="Tick"/> and <see cref="Receive"/>, and it
-/// hands back the messages it wants sent.
+/// reads no clock. You drive it by calling <see cref="Tick"/>, <see cref="Receive"/> and
+/// <see cref="Propose"/>, and it hands back the messages it wants sent.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -25,6 +25,7 @@ public sealed class RaftNode
 {
     private readonly RaftOptions _options;
     private readonly IRaftStorage _storage;
+    private readonly IStateMachine _stateMachine;
     private readonly Random _random;
     private readonly Dictionary<string, PeerProgress> _peers;
     private readonly HashSet<string> _votes = new(StringComparer.Ordinal);
@@ -33,28 +34,33 @@ public sealed class RaftNode
     private string? _votedFor;
     private RaftRole _role = RaftRole.Follower;
     private string? _leaderId;
+    private long _commitIndex;
+    private long _lastApplied;
     private int _electionElapsed;
     private int _heartbeatElapsed;
     private int _electionTimeout;
 
     /// <summary>
     /// Restores a server from whatever <paramref name="storage"/> holds. A first boot starts at
-    /// term 0 with an empty log; a restart resumes from the durable term and vote.
+    /// term 0 with an empty log; a restart resumes from the durable term, vote and log.
     /// </summary>
     /// <param name="options">Cluster membership and timing, in ticks.</param>
     /// <param name="storage">Durable term, vote and log.</param>
+    /// <param name="stateMachine">The machine committed entries are applied to.</param>
     /// <param name="random">
     /// Source of the randomized election timeouts. Seed it to make a run reproducible.
     /// </param>
-    public RaftNode(RaftOptions options, IRaftStorage storage, Random random)
+    public RaftNode(RaftOptions options, IRaftStorage storage, IStateMachine stateMachine, Random random)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(storage);
+        ArgumentNullException.ThrowIfNull(stateMachine);
         ArgumentNullException.ThrowIfNull(random);
         options.Validate();
 
         _options = options;
         _storage = storage;
+        _stateMachine = stateMachine;
         _random = random;
         _peers = options.Peers.ToDictionary(peer => peer, _ => new PeerProgress(), StringComparer.Ordinal);
 
@@ -79,6 +85,12 @@ public sealed class RaftNode
 
     /// <summary>The leader this server last heard from, or null while an election is undecided.</summary>
     public string? LeaderId => _leaderId;
+
+    /// <summary>Highest log index known to be committed.</summary>
+    public long CommitIndex => _commitIndex;
+
+    /// <summary>Highest log index handed to the state machine.</summary>
+    public long LastApplied => _lastApplied;
 
     /// <summary>Highest index in this server's log.</summary>
     public long LastLogIndex => _storage.LastIndex;
@@ -162,6 +174,57 @@ public sealed class RaftNode
         return output.Build();
     }
 
+    /// <summary>
+    /// Offers a command to this server. A leader appends it and starts replicating; anything else
+    /// refuses and reports the leader it knows of. The command is not committed when this returns:
+    /// watch <see cref="RaftOutput.Applied"/> for the index it was given.
+    /// </summary>
+    public ProposeResult Propose(string command)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+
+        if (_role != RaftRole.Leader)
+        {
+            return new ProposeResult(false, 0, _leaderId, RaftOutput.Empty);
+        }
+
+        var output = new OutputBuilder();
+        var index = _storage.LastIndex + 1;
+        _storage.Append([LogEntry.ForCommand(index, _currentTerm, command)]);
+
+        BroadcastAppendEntries(output);
+        _heartbeatElapsed = 0;
+
+        // A single server cluster is its own majority, so the entry is committed already.
+        MaybeAdvanceCommit(output);
+
+        return new ProposeResult(true, index, _options.NodeId, output.Build());
+    }
+
+    /// <summary>Describes this server for an operator. Never used by the algorithm itself.</summary>
+    public RaftStatus Describe()
+    {
+        var followers = _role == RaftRole.Leader
+            ? _peers
+                .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => new FollowerStatus(pair.Key, pair.Value.NextIndex, pair.Value.MatchIndex, false))
+                .ToArray()
+            : [];
+
+        return new RaftStatus(
+            _options.NodeId,
+            _role,
+            _currentTerm,
+            _leaderId,
+            _votedFor,
+            _commitIndex,
+            _lastApplied,
+            _storage.LastIndex,
+            LastLogTerm,
+            _storage.SnapshotIndex,
+            followers);
+    }
+
     private void StartElection(OutputBuilder output)
     {
         _role = RaftRole.Candidate;
@@ -202,8 +265,14 @@ public sealed class RaftNode
             progress.Reset(next);
         }
 
-        // Establish authority immediately, before any follower's election timeout can elapse.
+        // Section 8: a leader that has not yet committed anything in its own term cannot know which
+        // entries from earlier terms are committed, because the commit rule below only ever counts
+        // replicas for its own. Appending a blank entry and committing it settles that on the first
+        // round of replication.
+        _storage.Append([LogEntry.Blank(next, _currentTerm)]);
+
         BroadcastAppendEntries(output);
+        MaybeAdvanceCommit(output);
     }
 
     private void HandleRequestVote(RequestVoteRequest request, OutputBuilder output)
@@ -247,7 +316,7 @@ public sealed class RaftNode
     {
         if (request.Term < _currentTerm)
         {
-            output.Send(new AppendEntriesReply(_options.NodeId, request.From, _currentTerm, false, 0, 0, 0));
+            output.Send(Reject(request.From, conflictTerm: 0, conflictIndex: 0));
             return;
         }
 
@@ -257,30 +326,171 @@ public sealed class RaftNode
         _leaderId = request.From;
         ResetElectionTimer();
 
-        output.Send(new AppendEntriesReply(
-            _options.NodeId, request.From, _currentTerm, true, _storage.LastIndex, 0, 0));
+        if (!_storage.TryGetTerm(request.PrevLogIndex, out var localPrevTerm))
+        {
+            // Our log simply stops short. Point the leader at the first index we are missing.
+            output.Send(Reject(request.From, conflictTerm: 0, conflictIndex: _storage.LastIndex + 1));
+            return;
+        }
+
+        if (localPrevTerm != request.PrevLogTerm)
+        {
+            // We hold a different entry there. Reporting the whole conflicting term lets the leader
+            // skip it in one round trip instead of walking back an index at a time. Section 5.3.
+            output.Send(Reject(request.From, localPrevTerm, FirstIndexOfTerm(localPrevTerm, request.PrevLogIndex)));
+            return;
+        }
+
+        var lastNewIndex = request.PrevLogIndex;
+        foreach (var entry in request.Entries)
+        {
+            if (_storage.TryGetTerm(entry.Index, out var existingTerm))
+            {
+                if (existingTerm == entry.Term)
+                {
+                    // Same index and term means the same entry, by the Log Matching Property.
+                    lastNewIndex = entry.Index;
+                    continue;
+                }
+
+                // Only a genuine conflict truncates. A delayed duplicate of an older request must
+                // never delete entries we have accepted since.
+                _storage.TruncateFrom(entry.Index);
+            }
+
+            _storage.Append([entry]);
+            lastNewIndex = entry.Index;
+        }
+
+        if (request.LeaderCommit > _commitIndex)
+        {
+            _commitIndex = Math.Min(request.LeaderCommit, lastNewIndex);
+            ApplyCommitted(output);
+        }
+
+        output.Send(Accept(request.From, lastNewIndex));
     }
 
     private void HandleAppendEntriesReply(AppendEntriesReply reply, OutputBuilder output)
     {
         if (_role != RaftRole.Leader
             || reply.Term != _currentTerm
-            || !_peers.TryGetValue(reply.From, out var progress)
-            || !reply.Success)
+            || !_peers.TryGetValue(reply.From, out var progress))
         {
             return;
         }
 
-        progress.MatchIndex = Math.Max(progress.MatchIndex, reply.MatchIndex);
-        progress.NextIndex = Math.Max(progress.NextIndex, progress.MatchIndex + 1);
+        if (reply.Success)
+        {
+            progress.MatchIndex = reply.MatchIndex;
+            progress.NextIndex = progress.MatchIndex + 1;
+
+            MaybeAdvanceCommit(output);
+
+            if (progress.NextIndex <= _storage.LastIndex)
+            {
+                // Still behind. Keep the pipe full instead of waiting for the next heartbeat.
+                SendAppendEntries(reply.From, progress, output);
+            }
+
+            return;
+        }
+
+        var next = reply.ConflictIndex;
+        if (reply.ConflictTerm > 0)
+        {
+            // We may hold the follower's conflicting term ourselves, in which case everything up to
+            // our last entry of that term already agrees and we can resume right after it.
+            var lastOfTerm = LastIndexOfTerm(reply.ConflictTerm);
+            if (lastOfTerm > 0)
+            {
+                next = lastOfTerm + 1;
+            }
+        }
+
+        progress.NextIndex = Math.Clamp(next, progress.MatchIndex + 1, _storage.LastIndex + 1);
+        SendAppendEntries(reply.From, progress, output);
     }
 
     private void BroadcastAppendEntries(OutputBuilder output)
     {
-        foreach (var peer in _peers.Keys)
+        foreach (var (peer, progress) in _peers)
         {
-            output.Send(new AppendEntriesRequest(
-                _options.NodeId, peer, _currentTerm, _storage.LastIndex, LastLogTerm, [], 0));
+            SendAppendEntries(peer, progress, output);
+        }
+    }
+
+    private void SendAppendEntries(string peer, PeerProgress progress, OutputBuilder output)
+    {
+        var prevIndex = progress.NextIndex - 1;
+        if (!_storage.TryGetTerm(prevIndex, out var prevTerm))
+        {
+            return;
+        }
+
+        var entries = _storage.Read(progress.NextIndex, _options.MaxEntriesPerAppend);
+        output.Send(new AppendEntriesRequest(
+            _options.NodeId, peer, _currentTerm, prevIndex, prevTerm, entries, _commitIndex));
+    }
+
+    private void MaybeAdvanceCommit(OutputBuilder output)
+    {
+        if (_role != RaftRole.Leader)
+        {
+            return;
+        }
+
+        for (var index = _storage.LastIndex; index > _commitIndex; index--)
+        {
+            if (!_storage.TryGetTerm(index, out var term))
+            {
+                break;
+            }
+
+            // Section 5.4.2: counting replicas is not enough for an entry from an earlier term,
+            // because a majority holding it does not stop a different leader from overwriting it.
+            // Terms never decrease along the log, so once we walk past our own entries there is
+            // nothing left below that this rule could commit.
+            if (term != _currentTerm)
+            {
+                break;
+            }
+
+            var replicas = 1; // this server stores it by construction
+            foreach (var progress in _peers.Values)
+            {
+                if (progress.MatchIndex >= index)
+                {
+                    replicas++;
+                }
+            }
+
+            if (replicas >= _options.Quorum)
+            {
+                _commitIndex = index;
+                ApplyCommitted(output);
+                return;
+            }
+        }
+    }
+
+    private void ApplyCommitted(OutputBuilder output)
+    {
+        while (_lastApplied < _commitIndex)
+        {
+            var entries = _storage.Read(_lastApplied + 1, 1);
+            if (entries.Count == 0)
+            {
+                break;
+            }
+
+            var entry = entries[0];
+            var result = entry.Kind == LogEntryKind.NoOp
+                ? null
+                : _stateMachine.Apply(entry.Index, entry.Command);
+
+            _lastApplied = entry.Index;
+            output.Apply(new AppliedEntry(entry.Index, entry.Term, result));
         }
     }
 
@@ -292,6 +502,48 @@ public sealed class RaftNode
             ? lastLogTerm > localTerm
             : lastLogIndex >= _storage.LastIndex;
     }
+
+    private long FirstIndexOfTerm(long term, long from)
+    {
+        var index = from;
+        var floor = _storage.SnapshotIndex + 1;
+        while (index > floor && _storage.TryGetTerm(index - 1, out var previous) && previous == term)
+        {
+            index--;
+        }
+
+        return index;
+    }
+
+    private long LastIndexOfTerm(long term)
+    {
+        for (var index = _storage.LastIndex; index > _storage.SnapshotIndex; index--)
+        {
+            if (!_storage.TryGetTerm(index, out var candidate))
+            {
+                break;
+            }
+
+            if (candidate == term)
+            {
+                return index;
+            }
+
+            if (candidate < term)
+            {
+                // Terms never decrease along the log, so we have walked past where it would be.
+                break;
+            }
+        }
+
+        return 0;
+    }
+
+    private AppendEntriesReply Accept(string to, long matchIndex) =>
+        new(_options.NodeId, to, _currentTerm, true, matchIndex, 0, 0);
+
+    private AppendEntriesReply Reject(string to, long conflictTerm, long conflictIndex) =>
+        new(_options.NodeId, to, _currentTerm, false, 0, conflictTerm, conflictIndex);
 
     private void Persist() => _storage.WriteHardState(new HardState(_currentTerm, _votedFor));
 
@@ -322,6 +574,8 @@ public sealed class RaftNode
         private readonly List<AppliedEntry> _applied = [];
 
         public void Send(RaftMessage message) => _messages.Add(message);
+
+        public void Apply(AppliedEntry entry) => _applied.Add(entry);
 
         public RaftOutput Build() =>
             _messages.Count == 0 && _applied.Count == 0 ? RaftOutput.Empty : new RaftOutput(_messages, _applied);

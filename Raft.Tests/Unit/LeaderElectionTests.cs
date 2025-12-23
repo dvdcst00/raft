@@ -1,6 +1,7 @@
 using Raft.Consensus.Configuration;
 using Raft.Consensus.Messages;
 using Raft.Consensus.Node;
+using Raft.Consensus.StateMachines;
 using Raft.Consensus.Storage;
 using Raft.Domain;
 
@@ -197,7 +198,7 @@ public sealed class LeaderElectionTests
     {
         var options = Options();
         options.Peers = [];
-        var node = new RaftNode(options, new InMemoryRaftStorage(), new Random(1));
+        var node = new RaftNode(options, new InMemoryRaftStorage(), new NullStateMachine(), new Random(1));
 
         var messages = TickUntilElection(node);
 
@@ -225,7 +226,7 @@ public sealed class LeaderElectionTests
             }
         }
 
-        return (new RaftNode(Options(), storage, new Random(seed)), storage);
+        return (new RaftNode(Options(), storage, new NullStateMachine(), new Random(seed)), storage);
     }
 
     private static IReadOnlyList<RaftMessage> TickUntilElection(RaftNode node)
