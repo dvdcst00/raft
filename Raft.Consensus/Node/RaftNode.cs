@@ -383,8 +383,10 @@ public sealed class RaftNode
 
         if (reply.Success)
         {
-            progress.MatchIndex = reply.MatchIndex;
-            progress.NextIndex = progress.MatchIndex + 1;
+            // The follower reports the index it reached rather than letting us infer it, so a
+            // delayed reply to a short request cannot undo a longer one that already landed.
+            progress.MatchIndex = Math.Max(progress.MatchIndex, reply.MatchIndex);
+            progress.NextIndex = Math.Max(progress.NextIndex, progress.MatchIndex + 1);
 
             MaybeAdvanceCommit(output);
 

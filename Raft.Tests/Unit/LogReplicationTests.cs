@@ -165,6 +165,18 @@ public sealed class LogReplicationTests
     }
 
     [Fact]
+    public void ALeaderIgnoresADelayedAckThatWouldWalkAFollowerBackwards()
+    {
+        var cluster = Elect(leaderLog: [1, 1, 1], followerLog: []);
+        var last = cluster.LeaderStorage.LastIndex;
+
+        cluster.Leader.Receive(Ack("F", cluster.Leader.CurrentTerm, matchIndex: last));
+        cluster.Leader.Receive(Ack("F", cluster.Leader.CurrentTerm, matchIndex: 1));
+
+        Assert.Equal(last, cluster.Leader.Describe().Followers.Single(f => f.NodeId == "F").MatchIndex);
+    }
+
+    [Fact]
     public void ReplicatedEntriesReachTheStateMachineInIndexOrder()
     {
         var cluster = Elect(leaderLog: [], followerLog: []);
