@@ -130,6 +130,22 @@ public sealed class LogReplicationTests
     }
 
     [Fact]
+    public void AStaleAppendDoesNotWalkAFollowersCommitIndexBackwards()
+    {
+        // A leader committed well ahead can still have a short, delayed request in flight. Taking
+        // min(leaderCommit, last new entry) without checking that it moves forward would drop the
+        // follower's commit index, and with it its account of what it has already applied.
+        var (follower, _) = FollowerWithStorage([]);
+        Send(follower, new AppendEntriesRequest("L", "F", 5, 0, 0, Entries(1, [5, 5, 5, 5]), LeaderCommit: 4));
+        Assert.Equal(4, follower.CommitIndex);
+
+        // Arrives late, carries fewer entries, and names a commit index the follower is already past.
+        Send(follower, new AppendEntriesRequest("L", "F", 5, 0, 0, Entries(1, [5, 5]), LeaderCommit: 9));
+
+        Assert.Equal(4, follower.CommitIndex);
+    }
+
+    [Fact]
     public void ALeaderDoesNotCommitAnEntryFromAnEarlierTermOnReplicaCountAlone()
     {
         // Figure 8. Entry 2 is from term 2 and is now on a majority, but a majority is not enough:

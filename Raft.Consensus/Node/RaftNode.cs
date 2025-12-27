@@ -362,9 +362,10 @@ public sealed class RaftNode
             lastNewIndex = entry.Index;
         }
 
-        if (request.LeaderCommit > _commitIndex)
+        var leaderCommit = Math.Min(request.LeaderCommit, lastNewIndex);
+        if (leaderCommit > _commitIndex)
         {
-            _commitIndex = Math.Min(request.LeaderCommit, lastNewIndex);
+            _commitIndex = leaderCommit;
             ApplyCommitted(output);
         }
 
