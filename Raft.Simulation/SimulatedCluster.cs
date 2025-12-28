@@ -1,0 +1,198 @@
+using Raft.Consensus.Configuration;
+using Raft.Consensus.Messages;
+using Raft.Consensus.Node;
+using Raft.Domain;
+
+namespace Raft.Simulation;
+
+/// <summary>
+/// A whole Raft cluster running inside one thread on a logical clock, with the network modelled
+/// explicitly. No sockets, no timers, no wall clock.
+/// </summary>
+/// <remarks>
+/// <para>
+/// This is only possible because <see cref="RaftNode"/> is a pure state machine. Every decision the
+/// cluster makes, including election timeouts and message latency, comes from a single seeded
+/// random source, so a run is a function of its seed. That turns a heisenbug into a unit test: note
+/// the seed, replay it, and the same partition happens at the same tick.
+/// </para>
+/// <para>
+/// A tick delivers every message whose latency has elapsed, then advances every running server.
+/// Nothing is concurrent, so an interleaving that breaks safety is one the scheduler chose rather
+/// than one the operating system happened to produce.
+/// </para>
+/// </remarks>
+public sealed class SimulatedCluster
+{
+    private readonly SimulationOptions _options;
+    private readonly Random _random;
+    private readonly List<SimulatedNode> _nodes = [];
+    private readonly List<InFlightMessage> _inFlight = [];
+    private long _sequence;
+
+    /// <summary>Builds a cluster of <see cref="SimulationOptions.NodeCount"/> servers, all followers.</summary>
+    public SimulatedCluster(SimulationOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        options.Validate();
+
+        _options = options;
+        _random = new Random(options.Seed);
+
+        var members = Enumerable.Range(1, options.NodeCount).Select(index => $"n{index}").ToArray();
+        foreach (var id in members)
+        {
+            _nodes.Add(new SimulatedNode(
+                new RaftOptions
+                {
+                    NodeId = id,
+                    Peers = [.. members.Where(other => other != id)],
+                    ElectionTimeoutMinTicks = options.ElectionTimeoutMinTicks,
+                    ElectionTimeoutMaxTicks = options.ElectionTimeoutMaxTicks,
+                    HeartbeatTicks = options.HeartbeatTicks,
+                    MaxEntriesPerAppend = options.MaxEntriesPerAppend,
+                    SnapshotThreshold = options.SnapshotThreshold,
+                    SnapshotChunkBytes = options.SnapshotChunkBytes,
+                },
+                // Derive each server's seed from the cluster seed so timeouts differ per server but
+                // the run as a whole stays a function of one number.
+                options.Seed * 31 + _nodes.Count));
+        }
+    }
+
+    /// <summary>Ticks elapsed since the cluster started.</summary>
+    public long Now { get; private set; }
+
+    /// <summary>Every server, in a stable order.</summary>
+    public IReadOnlyList<SimulatedNode> Nodes => _nodes;
+
+    /// <summary>Messages currently in flight.</summary>
+    public int InFlight => _inFlight.Count;
+
+    /// <summary>How many messages the network has thrown away.</summary>
+    public int Dropped { get; private set; }
+
+    /// <summary>Looks up a server by id.</summary>
+    public SimulatedNode Node(string id) =>
+        _nodes.SingleOrDefault(node => node.Id == id)
+        ?? throw new ArgumentException($"No server '{id}' in this cluster.", nameof(id));
+
+    /// <summary>
+    /// The one running leader, or null when there is none or the cluster is split and more than one
+    /// server believes it leads. Callers that want to catch that split should look at
+    /// <see cref="Leaders"/> instead.
+    /// </summary>
+    public SimulatedNode? Leader => Leaders.Count == 1 ? Leaders[0] : null;
+
+    /// <summary>Every running server that currently believes it is the leader.</summary>
+    public IReadOnlyList<SimulatedNode> Leaders =>
+        [.. _nodes.Where(node => node.IsRunning && node.Raft.Role == RaftRole.Leader)];
+
+    /// <summary>
+    /// Advances the clock by one tick: delivers whatever has arrived, then ticks every running
+    /// server and queues what they produced.
+    /// </summary>
+    public void Step()
+    {
+        Now++;
+        DeliverDue();
+
+        // Iterate the list rather than a dictionary so the order never depends on hashing.
+        foreach (var node in _nodes)
+        {
+            if (node.IsRunning)
+            {
+                Dispatch(node.Raft.Tick());
+            }
+        }
+    }
+
+    /// <summary>Advances the clock by <paramref name="ticks"/> ticks.</summary>
+    public void Run(int ticks)
+    {
+        for (var tick = 0; tick < ticks; tick++)
+        {
+            Step();
+        }
+    }
+
+    /// <summary>
+    /// Runs until <paramref name="condition"/> holds or <paramref name="maxTicks"/> elapse, and says
+    /// which happened. Handy for "wait for a leader" without hard coding how long that takes.
+    /// </summary>
+    public bool RunUntil(Func<SimulatedCluster, bool> condition, int maxTicks = 1000)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+
+        for (var tick = 0; tick < maxTicks; tick++)
+        {
+            if (condition(this))
+            {
+                return true;
+            }
+
+            Step();
+        }
+
+        return condition(this);
+    }
+
+    /// <summary>
+    /// Offers a command to the current leader. Returns false when there is no single leader to take
+    /// it, which is the honest answer during an election or a split.
+    /// </summary>
+    public bool TryPropose(string command, out long index)
+    {
+        index = 0;
+        if (Leader is not { } leader)
+        {
+            return false;
+        }
+
+        var result = leader.Raft.Propose(command);
+        if (!result.Accepted)
+        {
+            return false;
+        }
+
+        index = result.Index;
+        Dispatch(result.Output);
+        return true;
+    }
+
+    private void DeliverDue()
+    {
+        // Take the arrivals out first: handling a message queues more, and those belong to a later
+        // tick rather than to this one.
+        var due = _inFlight.Where(message => message.DeliverAt <= Now).ToList();
+        if (due.Count == 0)
+        {
+            return;
+        }
+
+        _inFlight.RemoveAll(message => message.DeliverAt <= Now);
+
+        // Ties are broken by send order, so a run never depends on list internals.
+        foreach (var message in due.OrderBy(message => message.DeliverAt).ThenBy(message => message.Sequence))
+        {
+            var target = _nodes.SingleOrDefault(node => node.Id == message.Payload.To);
+            if (target is not { IsRunning: true })
+            {
+                // Delivering to a crashed server is the same as losing the message.
+                Dropped++;
+                continue;
+            }
+
+            Dispatch(target.Raft.Receive(message.Payload));
+        }
+    }
+
+    private void Dispatch(RaftOutput output)
+    {
+        foreach (var message in output.Messages)
+        {
+            var latency = _random.Next(_options.MinLatencyTicks, _options.MaxLatencyTicks + 1);
+            _inFlight.Add(new InFlightMessage(message, Now + latency, _sequence++));
+        }
+    }
+}
