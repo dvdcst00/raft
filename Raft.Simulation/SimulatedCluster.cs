@@ -40,6 +40,8 @@ public sealed class SimulatedCluster
         _random = new Random(options.Seed);
 
         var members = Enumerable.Range(1, options.NodeCount).Select(index => $"n{index}").ToArray();
+        Faults = new NetworkFaults(members);
+
         foreach (var id in members)
         {
             _nodes.Add(new SimulatedNode(
@@ -62,6 +64,9 @@ public sealed class SimulatedCluster
 
     /// <summary>Ticks elapsed since the cluster started.</summary>
     public long Now { get; private set; }
+
+    /// <summary>The network underneath the cluster, and the knobs that break it.</summary>
+    public NetworkFaults Faults { get; }
 
     /// <summary>Every server, in a stable order.</summary>
     public IReadOnlyList<SimulatedNode> Nodes => _nodes;
@@ -113,6 +118,76 @@ public sealed class SimulatedCluster
         for (var tick = 0; tick < ticks; tick++)
         {
             Step();
+        }
+    }
+
+    /// <summary>
+    /// Runs while crashing servers, splitting the network and losing messages according to
+    /// <paramref name="profile"/>. Every decision comes from the cluster's seeded random source, so
+    /// the schedule of faults replays exactly.
+    /// </summary>
+    /// <param name="ticks">How long to run.</param>
+    /// <param name="profile">How often to break things.</param>
+    /// <param name="onTick">Called after each tick, typically to check invariants.</param>
+    public void RunChaos(int ticks, FaultProfile profile, Action<SimulatedCluster>? onTick = null)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        Faults.DropRate = profile.DropRate;
+
+        for (var tick = 0; tick < ticks; tick++)
+        {
+            InjectFaults(profile);
+            Step();
+            onTick?.Invoke(this);
+        }
+    }
+
+    /// <summary>Kills a server, keeping its storage. Volatile state is lost.</summary>
+    public void Crash(string nodeId) => Node(nodeId).Crash();
+
+    /// <summary>Brings a crashed server back, reading only what survived on its storage.</summary>
+    public void Restart(string nodeId) => Node(nodeId).Restart();
+
+    /// <summary>
+    /// Restores the cluster to a state where progress is possible again: everything running, the
+    /// network whole and no message loss. Liveness can only be asserted after this.
+    /// </summary>
+    public void Recover()
+    {
+        Faults.Heal();
+        Faults.DropRate = 0;
+
+        foreach (var node in _nodes.Where(node => !node.IsRunning))
+        {
+            node.Restart();
+        }
+    }
+
+    private void InjectFaults(FaultProfile profile)
+    {
+        var running = _nodes.Where(node => node.IsRunning).ToList();
+        var crashed = _nodes.Where(node => !node.IsRunning).ToList();
+
+        if (crashed.Count < profile.MaxCrashed && running.Count > 1 && _random.NextDouble() < profile.CrashChance)
+        {
+            running[_random.Next(running.Count)].Crash();
+        }
+
+        if (crashed.Count > 0 && _random.NextDouble() < profile.RestartChance)
+        {
+            crashed[_random.Next(crashed.Count)].Restart();
+        }
+
+        if (!Faults.IsPartitioned)
+        {
+            if (_nodes.Count > 1 && _random.NextDouble() < profile.PartitionChance)
+            {
+                Faults.SplitAt(_random.Next(1, _nodes.Count));
+            }
+        }
+        else if (_random.NextDouble() < profile.HealChance)
+        {
+            Faults.Heal();
         }
     }
 
@@ -179,6 +254,15 @@ public sealed class SimulatedCluster
             if (target is not { IsRunning: true })
             {
                 // Delivering to a crashed server is the same as losing the message.
+                Dropped++;
+                continue;
+            }
+
+            // Reachability is checked on arrival rather than on send, so a partition that forms
+            // while a message is in flight swallows it, which is what a real one does.
+            if (!Faults.CanReach(message.Payload.From, message.Payload.To)
+                || _random.NextDouble() < Faults.DropRate)
+            {
                 Dropped++;
                 continue;
             }
