@@ -20,6 +20,8 @@ public sealed class SimulatedNode
 {
     private readonly RaftOptions _options;
     private readonly int _seed;
+    private readonly Dictionary<long, long> _appliedTerms = [];
+    private readonly List<(long Index, long First, long Second)> _reapplied = [];
 
     internal SimulatedNode(RaftOptions options, int seed)
     {
@@ -48,6 +50,36 @@ public sealed class SimulatedNode
 
     /// <summary>How many times this server has been restarted.</summary>
     public int Restarts { get; private set; }
+
+    /// <summary>
+    /// Term of the entry applied at each index, for every index this server ever applied. Kept
+    /// across restarts on purpose: a server that re-applies an index with a different term after a
+    /// crash has broken State Machine Safety, and this is what catches it.
+    /// </summary>
+    public IReadOnlyDictionary<long, long> AppliedTerms => _appliedTerms;
+
+    /// <summary>
+    /// Indexes this server applied twice with different terms. Always empty in a correct run.
+    /// </summary>
+    public IReadOnlyList<(long Index, long First, long Second)> Reapplied => _reapplied;
+
+    internal void RecordApplied(IReadOnlyList<AppliedEntry> entries)
+    {
+        foreach (var entry in entries)
+        {
+            if (_appliedTerms.TryGetValue(entry.Index, out var previous))
+            {
+                if (previous != entry.Term)
+                {
+                    _reapplied.Add((entry.Index, previous, entry.Term));
+                }
+
+                continue;
+            }
+
+            _appliedTerms[entry.Index] = entry.Term;
+        }
+    }
 
     /// <summary>
     /// Kills the process. Everything volatile is lost; the log, term and vote on

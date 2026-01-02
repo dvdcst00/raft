@@ -107,7 +107,7 @@ public sealed class SimulatedCluster
         {
             if (node.IsRunning)
             {
-                Dispatch(node.Raft.Tick());
+                Dispatch(node, node.Raft.Tick());
             }
         }
     }
@@ -231,7 +231,7 @@ public sealed class SimulatedCluster
         }
 
         index = result.Index;
-        Dispatch(result.Output);
+        Dispatch(leader, result.Output);
         return true;
     }
 
@@ -267,12 +267,14 @@ public sealed class SimulatedCluster
                 continue;
             }
 
-            Dispatch(target.Raft.Receive(message.Payload));
+            Dispatch(target, target.Raft.Receive(message.Payload));
         }
     }
 
-    private void Dispatch(RaftOutput output)
+    private void Dispatch(SimulatedNode source, RaftOutput output)
     {
+        source.RecordApplied(output.Applied);
+
         foreach (var message in output.Messages)
         {
             var latency = _random.Next(_options.MinLatencyTicks, _options.MaxLatencyTicks + 1);
