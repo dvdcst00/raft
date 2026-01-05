@@ -39,13 +39,14 @@ public sealed class RaftNode
     private int _electionElapsed;
     private int _heartbeatElapsed;
     private int _electionTimeout;
+    private SnapshotAssembly? _incoming;
 
     /// <summary>
     /// Restores a server from whatever <paramref name="storage"/> holds. A first boot starts at
-    /// term 0 with an empty log; a restart resumes from the durable term, vote and log.
+    /// term 0 with an empty log; a restart resumes from the durable term, vote, log and snapshot.
     /// </summary>
     /// <param name="options">Cluster membership and timing, in ticks.</param>
-    /// <param name="storage">Durable term, vote and log.</param>
+    /// <param name="storage">Durable term, vote, log and snapshot.</param>
     /// <param name="stateMachine">The machine committed entries are applied to.</param>
     /// <param name="random">
     /// Source of the randomized election timeouts. Seed it to make a run reproducible.
@@ -67,6 +68,16 @@ public sealed class RaftNode
         var hardState = storage.ReadHardState();
         _currentTerm = hardState.CurrentTerm;
         _votedFor = hardState.VotedFor;
+
+        // A stored snapshot is by definition already committed and applied, so the state machine
+        // resumes from it rather than from an empty log.
+        var snapshot = storage.ReadSnapshot();
+        if (snapshot is not null)
+        {
+            stateMachine.Restore(snapshot.Data);
+            _commitIndex = snapshot.LastIncludedIndex;
+            _lastApplied = snapshot.LastIncludedIndex;
+        }
 
         ResetElectionTimer();
     }
@@ -152,6 +163,7 @@ public sealed class RaftNode
             _votedFor = null;
             _role = RaftRole.Follower;
             _leaderId = null;
+            _incoming = null;
             Persist();
         }
 
@@ -168,6 +180,12 @@ public sealed class RaftNode
                 break;
             case AppendEntriesReply reply:
                 HandleAppendEntriesReply(reply, output);
+                break;
+            case InstallSnapshotRequest request:
+                HandleInstallSnapshot(request, output);
+                break;
+            case InstallSnapshotReply reply:
+                HandleInstallSnapshotReply(reply, output);
                 break;
         }
 
@@ -201,13 +219,30 @@ public sealed class RaftNode
         return new ProposeResult(true, index, _options.NodeId, output.Build());
     }
 
+    /// <summary>
+    /// Takes a snapshot at the last applied index and discards the entries it replaces, regardless
+    /// of <see cref="RaftOptions.SnapshotThreshold"/>. Returns false when there is nothing to
+    /// compact. Snapshotting also happens on its own as entries are applied.
+    /// </summary>
+    public bool TakeSnapshot()
+    {
+        if (_lastApplied <= _storage.SnapshotIndex || !_storage.TryGetTerm(_lastApplied, out var term))
+        {
+            return false;
+        }
+
+        _storage.SaveSnapshot(new Snapshot(_lastApplied, term, _stateMachine.Capture()));
+        return true;
+    }
+
     /// <summary>Describes this server for an operator. Never used by the algorithm itself.</summary>
     public RaftStatus Describe()
     {
         var followers = _role == RaftRole.Leader
             ? _peers
                 .OrderBy(pair => pair.Key, StringComparer.Ordinal)
-                .Select(pair => new FollowerStatus(pair.Key, pair.Value.NextIndex, pair.Value.MatchIndex, false))
+                .Select(pair => new FollowerStatus(
+                    pair.Key, pair.Value.NextIndex, pair.Value.MatchIndex, pair.Value.SnapshotInFlight > 0))
                 .ToArray()
             : [];
 
@@ -326,6 +361,15 @@ public sealed class RaftNode
         _leaderId = request.From;
         ResetElectionTimer();
 
+        if (request.PrevLogIndex < _storage.SnapshotIndex)
+        {
+            // The consistency check cannot run against entries a snapshot replaced, but every one
+            // of them is committed, so claiming a match at the snapshot boundary is both true and
+            // enough for the leader to resume from the next index.
+            output.Send(Accept(request.From, _storage.SnapshotIndex));
+            return;
+        }
+
         if (!_storage.TryGetTerm(request.PrevLogIndex, out var localPrevTerm))
         {
             // Our log simply stops short. Point the leader at the first index we are missing.
@@ -387,6 +431,7 @@ public sealed class RaftNode
             // delayed reply to a short request cannot undo a longer one that already landed.
             progress.MatchIndex = Math.Max(progress.MatchIndex, reply.MatchIndex);
             progress.NextIndex = Math.Max(progress.NextIndex, progress.MatchIndex + 1);
+            progress.ClearSnapshot();
 
             MaybeAdvanceCommit(output);
 
@@ -411,8 +456,100 @@ public sealed class RaftNode
             }
         }
 
-        progress.NextIndex = Math.Clamp(next, progress.MatchIndex + 1, _storage.LastIndex + 1);
+        next = Math.Clamp(next, progress.MatchIndex + 1, _storage.LastIndex + 1);
+        progress.NextIndex = Math.Max(1, next);
         SendAppendEntries(reply.From, progress, output);
+    }
+
+    private void HandleInstallSnapshot(InstallSnapshotRequest request, OutputBuilder output)
+    {
+        if (request.Term < _currentTerm)
+        {
+            output.Send(new InstallSnapshotReply(
+                _options.NodeId, request.From, _currentTerm, request.LastIncludedIndex, 0, false));
+            return;
+        }
+
+        _role = RaftRole.Follower;
+        _leaderId = request.From;
+
+        // Every chunk is a sign of life from the leader, which is the reason the paper chunks
+        // snapshots at all: restoring a large one must not cost the follower an election timeout.
+        ResetElectionTimer();
+
+        if (_incoming is null || _incoming.LastIncludedIndex != request.LastIncludedIndex || request.Offset == 0)
+        {
+            _incoming = new SnapshotAssembly(request.LastIncludedIndex, request.LastIncludedTerm);
+        }
+
+        if (!_incoming.TryWrite(request.Offset, request.Data) || !request.Done)
+        {
+            // Either the chunk arrived out of order or there are more to come. Either way, tell the
+            // leader the offset we are actually waiting on.
+            output.Send(new InstallSnapshotReply(
+                _options.NodeId, request.From, _currentTerm, request.LastIncludedIndex, _incoming.Length, false));
+            return;
+        }
+
+        var snapshot = new Snapshot(_incoming.LastIncludedIndex, _incoming.LastIncludedTerm, _incoming.ToArray());
+        var length = snapshot.Length;
+        _incoming = null;
+
+        if (snapshot.LastIncludedIndex <= _lastApplied)
+        {
+            // We are at or past this point already. Restoring would roll the state machine back.
+            output.Send(new InstallSnapshotReply(
+                _options.NodeId, request.From, _currentTerm, snapshot.LastIncludedIndex, length, true));
+            return;
+        }
+
+        // Figure 13, step 6: when we hold the entry the snapshot ends at, the snapshot is a prefix
+        // of our log and everything after it is still valid. Otherwise the whole log is superseded.
+        if (_storage.TryGetTerm(snapshot.LastIncludedIndex, out var localTerm)
+            && localTerm == snapshot.LastIncludedTerm)
+        {
+            _storage.SaveSnapshot(snapshot);
+        }
+        else
+        {
+            _storage.ResetToSnapshot(snapshot);
+        }
+
+        _stateMachine.Restore(snapshot.Data);
+        _commitIndex = Math.Max(_commitIndex, snapshot.LastIncludedIndex);
+        _lastApplied = snapshot.LastIncludedIndex;
+
+        output.Send(new InstallSnapshotReply(
+            _options.NodeId, request.From, _currentTerm, snapshot.LastIncludedIndex, length, true));
+    }
+
+    private void HandleInstallSnapshotReply(InstallSnapshotReply reply, OutputBuilder output)
+    {
+        if (_role != RaftRole.Leader
+            || reply.Term != _currentTerm
+            || !_peers.TryGetValue(reply.From, out var progress)
+            || progress.SnapshotInFlight != reply.LastIncludedIndex)
+        {
+            return;
+        }
+
+        if (!reply.Complete)
+        {
+            progress.SnapshotOffset = reply.NextOffset;
+            SendSnapshotChunk(reply.From, progress, output);
+            return;
+        }
+
+        progress.MatchIndex = Math.Max(progress.MatchIndex, reply.LastIncludedIndex);
+        progress.NextIndex = Math.Max(progress.NextIndex, progress.MatchIndex + 1);
+        progress.ClearSnapshot();
+
+        MaybeAdvanceCommit(output);
+
+        if (progress.NextIndex <= _storage.LastIndex)
+        {
+            SendAppendEntries(reply.From, progress, output);
+        }
     }
 
     private void BroadcastAppendEntries(OutputBuilder output)
@@ -426,14 +563,50 @@ public sealed class RaftNode
     private void SendAppendEntries(string peer, PeerProgress progress, OutputBuilder output)
     {
         var prevIndex = progress.NextIndex - 1;
-        if (!_storage.TryGetTerm(prevIndex, out var prevTerm))
+
+        // The next entry this follower needs is inside our snapshot, so there is no log left to
+        // send it. Ship the snapshot instead. Section 7.
+        if (prevIndex < _storage.SnapshotIndex || !_storage.TryGetTerm(prevIndex, out var prevTerm))
         {
+            SendSnapshotChunk(peer, progress, output);
             return;
         }
 
         var entries = _storage.Read(progress.NextIndex, _options.MaxEntriesPerAppend);
         output.Send(new AppendEntriesRequest(
             _options.NodeId, peer, _currentTerm, prevIndex, prevTerm, entries, _commitIndex));
+    }
+
+    private void SendSnapshotChunk(string peer, PeerProgress progress, OutputBuilder output)
+    {
+        var snapshot = _storage.ReadSnapshot();
+        if (snapshot is null)
+        {
+            // Nothing compacted yet, so the follower can still be caught up from the log alone.
+            progress.NextIndex = Math.Max(1, Math.Min(progress.NextIndex, _storage.LastIndex + 1));
+            return;
+        }
+
+        if (progress.SnapshotInFlight != snapshot.LastIncludedIndex)
+        {
+            progress.SnapshotInFlight = snapshot.LastIncludedIndex;
+            progress.SnapshotOffset = 0;
+        }
+
+        var offset = Math.Clamp(progress.SnapshotOffset, 0, snapshot.Length);
+        var length = Math.Min(_options.SnapshotChunkBytes, snapshot.Length - offset);
+        var chunk = new byte[length];
+        Array.Copy(snapshot.Data, offset, chunk, 0, length);
+
+        output.Send(new InstallSnapshotRequest(
+            _options.NodeId,
+            peer,
+            _currentTerm,
+            snapshot.LastIncludedIndex,
+            snapshot.LastIncludedTerm,
+            offset,
+            chunk,
+            offset + length >= snapshot.Length));
     }
 
     private void MaybeAdvanceCommit(OutputBuilder output)
@@ -494,6 +667,12 @@ public sealed class RaftNode
 
             _lastApplied = entry.Index;
             output.Apply(new AppliedEntry(entry.Index, entry.Term, result));
+        }
+
+        if (_options.SnapshotThreshold > 0
+            && _lastApplied - _storage.SnapshotIndex >= _options.SnapshotThreshold)
+        {
+            TakeSnapshot();
         }
     }
 
@@ -563,11 +742,50 @@ public sealed class RaftNode
 
         public long MatchIndex { get; set; }
 
+        /// <summary>Index of the snapshot currently being transferred, or 0 when none is.</summary>
+        public long SnapshotInFlight { get; set; }
+
+        /// <summary>Byte offset of the next chunk to send.</summary>
+        public int SnapshotOffset { get; set; }
+
         public void Reset(long nextIndex)
         {
             NextIndex = nextIndex;
             MatchIndex = 0;
+            ClearSnapshot();
         }
+
+        public void ClearSnapshot()
+        {
+            SnapshotInFlight = 0;
+            SnapshotOffset = 0;
+        }
+    }
+
+    /// <summary>Reassembles a chunked snapshot on the receiving side.</summary>
+    private sealed class SnapshotAssembly(long lastIncludedIndex, long lastIncludedTerm)
+    {
+        private readonly List<byte> _buffer = [];
+
+        public long LastIncludedIndex { get; } = lastIncludedIndex;
+
+        public long LastIncludedTerm { get; } = lastIncludedTerm;
+
+        public int Length => _buffer.Count;
+
+        public bool TryWrite(int offset, byte[] data)
+        {
+            // Leaders always send chunks in order, so anything else is a duplicate or a reorder.
+            if (offset != _buffer.Count)
+            {
+                return false;
+            }
+
+            _buffer.AddRange(data);
+            return true;
+        }
+
+        public byte[] ToArray() => [.. _buffer];
     }
 
     /// <summary>Collects what one call produced so the caller gets a single immutable result.</summary>
