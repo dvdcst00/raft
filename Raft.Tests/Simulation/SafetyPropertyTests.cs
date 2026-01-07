@@ -42,6 +42,36 @@ public sealed class SafetyPropertyTests
     }
 
     [Theory]
+    [InlineData(5)]
+    [InlineData(77)]
+    [InlineData(9001)]
+    public void SafetyHoldsWithSnapshottingTurnedOn(int seed)
+    {
+        // Compaction is where safety checking gets awkward and therefore interesting: a server can
+        // now be missing entries it once held, and a lagging one has to be caught up by transfer.
+        var cluster = new SimulatedCluster(new SimulationOptions
+        {
+            Seed = seed,
+            SnapshotThreshold = 12,
+            SnapshotChunkBytes = 64,
+        });
+        var safety = new SafetyMonitor(cluster);
+
+        cluster.RunChaos(4000, new FaultProfile(), tick =>
+        {
+            if (tick.Now % 8 == 0)
+            {
+                tick.TryPropose(KeyValueCommand.Set($"k{tick.Now % 40}", $"v{tick.Now}").Serialize(), out _);
+            }
+
+            safety.Check();
+        });
+
+        safety.ThrowIfViolated();
+        Assert.Contains(cluster.Nodes, node => node.Storage.SnapshotIndex > 0);
+    }
+
+    [Theory]
     [InlineData(13)]
     [InlineData(101)]
     public void TheClusterRecoversAndAgreesOnceTheFaultsStop(int seed)
