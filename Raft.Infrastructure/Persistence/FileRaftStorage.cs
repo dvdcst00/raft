@@ -248,6 +248,13 @@ public sealed class FileRaftStorage : IRaftStorage, IDisposable
         }
 
         _log.Position = _log.Length;
+
+        // Recovery may have skipped entries a snapshot covers, leaving the offsets shifted. A
+        // rewrite puts the file back in step with the index in one pass.
+        if (_offsets.Count > 0 && _offsets[0] != 0)
+        {
+            RewriteLog();
+        }
     }
 
     private void WriteSnapshot(Snapshot snapshot)

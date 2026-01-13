@@ -205,6 +205,35 @@ public sealed class FileRaftStorageTests : IDisposable
     }
 
     [Fact]
+    public void ASnapshotWrittenBeforeTheLogWasRewrittenIsRepairedOnRecovery()
+    {
+        // The snapshot goes to disk first, so a crash before the log is trimmed leaves entries the
+        // snapshot already covers. Recovery has to drop them rather than replay them.
+        using (var storage = Open())
+        {
+            storage.Append(Entries(1, [1, 1, 1, 1]));
+        }
+
+        using (var writer = new BinaryWriter(File.Create(Path.Combine(_directory, "snapshot.dat"))))
+        {
+            writer.Write(2L);
+            writer.Write(1L);
+            writer.Write(1);
+            writer.Write((byte)42);
+        }
+
+        using var reopened = Open();
+
+        Assert.Equal(2, reopened.SnapshotIndex);
+        Assert.Equal(4, reopened.LastIndex);
+        Assert.Equal([3L, 4L], reopened.Read(3, 10).Select(entry => entry.Index));
+
+        // And the log file now matches the index, so the next append is not misplaced.
+        reopened.Append(Entries(5, [1]));
+        Assert.Equal(5, reopened.LastIndex);
+    }
+
+    [Fact]
     public void ARestartedNodeComesBackWithItsTermAndVoteAndRebuildsItsStore()
     {
         // The whole point of the file storage, end to end. A single server cluster is its own
