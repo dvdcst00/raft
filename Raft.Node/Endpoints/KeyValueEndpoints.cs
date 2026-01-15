@@ -43,7 +43,9 @@ public static class KeyValueEndpoints
 
     private static async Task<IResult> GetAsync(
         string key,
-        bool linearizable,
+        // Nullable so the query parameter is optional: a non nullable bool would make every plain
+        // read a 400.
+        bool? linearizable,
         HttpContext context,
         RaftHost host,
         KeyValueStateMachine store,
@@ -56,7 +58,7 @@ public static class KeyValueEndpoints
             return Redirect(context, status.LeaderId, cluster.Value);
         }
 
-        if (!linearizable)
+        if (linearizable is not true)
         {
             // A local read. Cheap, and correct as long as this server really is still the leader,
             // which is exactly the assumption a partition can invalidate without warning.
