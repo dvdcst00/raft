@@ -1,0 +1,89 @@
+version: '3.9'
+
+# A five server cluster, the size the paper uses as its example: it keeps a majority with two
+# servers down, which is the point at which failures stop being interesting one at a time.
+#
+# Each server gets its own volume. That is not tidiness: the term, vote and log on it are what let a
+# restarted server rejoin without breaking safety, so sharing one would be the same as corrupting it.
+
+x-node: &node
+  build:
+    context: .
+    dockerfile: Raft.Node/Dockerfile
+  environment: &node-environment
+    ASPNETCORE_URLS: http://0.0.0.0:8080
+    Cluster__Members__n1: http://raft-n1:8080
+    Cluster__Members__n2: http://raft-n2:8080
+    Cluster__Members__n3: http://raft-n3:8080
+    Cluster__Members__n4: http://raft-n4:8080
+    Cluster__Members__n5: http://raft-n5:8080
+    Raft__SnapshotThreshold: "2000"
+  restart: unless-stopped
+
+services:
+  n1:
+    <<: *node
+    container_name: raft-n1
+    environment:
+      <<: *node-environment
+      Cluster__NodeId: n1
+      Cluster__DataDirectory: /data
+    ports:
+      - "8081:8080"
+    volumes:
+      - n1_data:/data
+
+  n2:
+    <<: *node
+    container_name: raft-n2
+    environment:
+      <<: *node-environment
+      Cluster__NodeId: n2
+      Cluster__DataDirectory: /data
+    ports:
+      - "8082:8080"
+    volumes:
+      - n2_data:/data
+
+  n3:
+    <<: *node
+    container_name: raft-n3
+    environment:
+      <<: *node-environment
+      Cluster__NodeId: n3
+      Cluster__DataDirectory: /data
+    ports:
+      - "8083:8080"
+    volumes:
+      - n3_data:/data
+
+  n4:
+    <<: *node
+    container_name: raft-n4
+    environment:
+      <<: *node-environment
+      Cluster__NodeId: n4
+      Cluster__DataDirectory: /data
+    ports:
+      - "8084:8080"
+    volumes:
+      - n4_data:/data
+
+  n5:
+    <<: *node
+    container_name: raft-n5
+    environment:
+      <<: *node-environment
+      Cluster__NodeId: n5
+      Cluster__DataDirectory: /data
+    ports:
+      - "8085:8080"
+    volumes:
+      - n5_data:/data
+
+volumes:
+  n1_data:
+  n2_data:
+  n3_data:
+  n4_data:
+  n5_data:

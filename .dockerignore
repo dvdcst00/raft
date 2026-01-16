@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+**/.vs/
+.git/
+.github/
+*.user
+docs/
+# the dashboard renders these two, so they have to reach the build context
+!docs/api.md
+!docs/design.md
