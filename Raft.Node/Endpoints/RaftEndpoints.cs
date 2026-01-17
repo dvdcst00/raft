@@ -48,6 +48,20 @@ public static class RaftEndpoints
                 "Read only and local: it answers from this server's own view, which during a "
                 + "partition is exactly the point.");
 
+        group.MapGet("/raft/log", async (
+            long? from,
+            int? count,
+            RaftHost host,
+            CancellationToken cancellationToken) =>
+        {
+            var entries = await host.ReadLogAsync(from ?? 1, Math.Clamp(count ?? 50, 1, 500), cancellationToken);
+            return Results.Ok(entries.Select(LogEntryResponse.From));
+        })
+            .WithSummary("Reads a window of this server's log.")
+            .WithDescription(
+                "Entries a snapshot has already replaced are gone, so a window below the snapshot "
+                + "index starts at the first entry that still exists.");
+
         return builder;
     }
 

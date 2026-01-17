@@ -1,0 +1,201 @@
+@page
+@model IndexModel
+@{
+    ViewData["Title"] = "Overview";
+}
+
+<section class="mb-7">
+    <p class="eyebrow">Cluster</p>
+    <h1 class="text-2xl font-semibold mt-1">Consensus at a glance</h1>
+    <p class="text-sm text-base-content/60 mt-2 max-w-3xl">
+        Every figure below is one server's own answer, gathered in parallel. Nothing is reconciled:
+        during a partition two servers really do disagree about who leads, and that disagreement is
+        the thing worth looking at.
+    </p>
+</section>
+
+<section class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-7" id="summary"></section>
+
+<section class="mb-7">
+    <div class="flex items-baseline justify-between mb-3">
+        <h2 class="text-sm font-semibold">Servers</h2>
+        <span class="eyebrow" id="observed"></span>
+    </div>
+    <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3" id="nodes"></div>
+</section>
+
+<section class="mb-7">
+    <div class="flex items-baseline justify-between mb-3">
+        <h2 class="text-sm font-semibold">Replicated log</h2>
+        <div class="legend">
+            <span><i style="background: hsl(var(--bc) / .18)"></i> in a snapshot</span>
+            <span><i style="background: var(--term-1)"></i> committed</span>
+            <span><i style="background: var(--term-1); opacity: .45"></i> not yet committed</span>
+            <span><i style="background: hsl(var(--bc) / .07)"></i> missing</span>
+        </div>
+    </div>
+    <div class="bg-base-100 border border-base-content/10 rounded-md p-4 overflow-x-auto">
+        <table class="matrix" id="matrix"></table>
+        <p class="text-xs text-base-content/50 mt-3">
+            Colour is the term an entry was created in. Two servers holding the same index in the
+            same colour hold the same command, and everything before it as well: that is the Log
+            Matching Property, and a colour change down a column is a log about to be repaired.
+        </p>
+    </div>
+</section>
+
+@section Scripts {
+<script>
+const TERM_COLOURS = 6;
+const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
+const termColour = term => `var(--term-${((term - 1) % TERM_COLOURS) + 1})`;
+const roleColour = node => node.online ? `var(--role-${node.role.toLowerCase()})` : 'var(--role-offline)';
+
+function tile(label, value, note) {
+    const box = el('div', 'bg-base-100 border border-base-content/10 rounded-md px-4 py-3');
+    box.append(el('div', 'eyebrow', label));
+    box.append(el('div', 'text-2xl font-semibold mt-1 tnum', value));
+    if (note) box.append(el('div', 'text-xs text-base-content/50 mt-1', note));
+    return box;
+}
+
+function renderSummary(view) {
+    const target = document.getElementById('summary');
+    target.replaceChildren();
+
+    const leaders = view.leaders.map(n => n.nodeId);
+    const leaderLabel = leaders.length === 1 ? leaders[0] : leaders.length === 0 ? 'none' : leaders.join(' / ');
+    const online = view.nodes.filter(n => n.online).length;
+
+    target.append(tile('Leader', leaderLabel, leaders.length > 1 ? 'two servers claim it; only the newer term can commit' : 'the only server that accepts writes'));
+    target.append(tile('Term', view.term, 'a new term means an election happened'));
+    target.append(tile('Committed', view.commitIndex, `of ${view.lastLogIndex} entries in the longest log`));
+    target.append(tile('Reachable', `${online} / ${view.nodes.length}`, view.hasQuorum ? `quorum of ${view.quorum} is met` : `below the quorum of ${view.quorum}; no writes can commit`));
+}
+
+function renderNodes(view) {
+    const target = document.getElementById('nodes');
+    target.replaceChildren();
+
+    for (const node of view.nodes) {
+        const card = el('div', node.online ? 'node' : 'node node--offline');
+        card.style.setProperty('--accent', roleColour(node));
+
+        card.append(el('div', 'node__role', node.online ? node.role : 'unreachable'));
+        card.append(el('div', 'node__id', node.nodeId));
+
+        const facts = el('dl', 'grid grid-cols-2 gap-x-4 gap-y-1 mt-3 text-xs');
+        const fact = (k, v) => { facts.append(el('dt', 'text-base-content/50', k)); facts.append(el('dd', 'text-right tnum', v)); };
+
+        if (node.online) {
+            fact('term', node.term);
+            fact('commit / log', `${node.commitIndex} / ${node.lastLogIndex}`);
+            fact('applied', node.lastApplied);
+            if (node.snapshotIndex > 0) fact('snapshot', `≤ ${node.snapshotIndex}`);
+            if (node.role !== 'Leader') fact('follows', node.leaderId ?? '—');
+        } else {
+            fact('address', node.address.replace(/^https?:\/\//, ''));
+        }
+        card.append(facts);
+
+        if (node.followers.length > 0) {
+            card.append(el('div', 'eyebrow mt-4 mb-1', 'replication'));
+            for (const follower of node.followers) {
+                const row = el('div', 'flex items-center gap-2 text-xs py-0.5');
+                row.append(el('span', 'w-8 text-base-content/60', follower.nodeId));
+
+                const track = el('div', 'flex-1 h-1.5 rounded-sm bg-base-content/10 overflow-hidden');
+                const fill = el('div', 'h-full');
+                const reach = node.lastLogIndex > 0 ? (follower.matchIndex / node.lastLogIndex) * 100 : 0;
+                fill.style.width = `${Math.max(0, Math.min(100, reach))}%`;
+                fill.style.background = follower.sendingSnapshot ? 'var(--role-candidate)' : 'var(--role-leader)';
+                track.append(fill);
+                row.append(track);
+
+                row.append(el('span', 'w-14 text-right tnum text-base-content/60',
+                    follower.sendingSnapshot ? 'snapshot' : `${follower.matchIndex}`));
+                card.append(row);
+            }
+        }
+
+        target.append(card);
+    }
+}
+
+function renderMatrix(view) {
+    const table = document.getElementById('matrix');
+    table.replaceChildren();
+
+    const highest = Math.max(1, ...view.nodes.map(n => n.lastLogIndex));
+    const first = Math.max(1, highest - 39);
+
+    const head = el('tr');
+    head.append(el('th', '', ''));
+    for (let index = first; index <= highest; index++) {
+        const cell = el('th', '', `${index}`);
+        cell.style.textAlign = 'center';
+        cell.style.padding = '0';
+        head.append(cell);
+    }
+    table.append(head);
+
+    for (const node of view.nodes) {
+        const row = el('tr');
+        row.append(el('th', '', node.nodeId));
+
+        const byIndex = new Map(node.log.map(entry => [entry.index, entry]));
+
+        for (let index = first; index <= highest; index++) {
+            const td = el('td');
+            const cell = el('div', 'cell');
+
+            if (!node.online) {
+                cell.classList.add('cell--empty');
+            } else if (index <= node.snapshotIndex) {
+                cell.classList.add('cell--snapshot');
+                cell.textContent = '·';
+                cell.title = `index ${index}: replaced by a snapshot`;
+            } else if (byIndex.has(index)) {
+                const entry = byIndex.get(index);
+                cell.style.background = termColour(entry.term);
+                cell.textContent = entry.term;
+                if (index > node.commitIndex) cell.classList.add('cell--uncommitted');
+                if (entry.kind === 'NoOp') cell.classList.add('cell--noop');
+                cell.title = `index ${index}, term ${entry.term}\n${entry.kind === 'NoOp' ? "the leader's blank entry" : entry.command}`;
+            } else {
+                cell.classList.add('cell--empty');
+                cell.title = `index ${index}: this server does not have it`;
+            }
+
+            td.append(cell);
+            row.append(td);
+        }
+
+        table.append(row);
+    }
+}
+
+async function refresh() {
+    const pulse = document.getElementById('pulse');
+    try {
+        const response = await fetch('/api/cluster', { cache: 'no-store' });
+        if (!response.ok) throw new Error(response.status);
+        const view = await response.json();
+
+        renderSummary(view);
+        renderNodes(view);
+        renderMatrix(view);
+
+        document.getElementById('observed').textContent = `probed ${new Date(view.observedAt).toLocaleTimeString()}`;
+        pulse.textContent = 'live';
+        pulse.className = 'text-xs text-success';
+    } catch {
+        pulse.textContent = 'dashboard cannot reach the cluster';
+        pulse.className = 'text-xs text-error';
+    }
+}
+
+refresh();
+setInterval(refresh, 700);
+</script>
+}

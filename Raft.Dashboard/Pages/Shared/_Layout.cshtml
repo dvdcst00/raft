@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="business">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>@ViewData["Title"] · Raft Console</title>
+
+    <script src="https://cdn.tailwindcss.com?plugins=typography"></script>
+    <link href="https://cdn.jsdelivr.net/npm/daisyui@@4.12.14/dist/full.min.css" rel="stylesheet" type="text/css" />
+
+    <style>
+        :root {
+            --role-leader: #2fa06a;
+            --role-follower: #2f80c8;
+            --role-candidate: #b0871f;
+            --role-offline: #b23a52;
+
+            /* Terms are cycled through these, so the log matrix reads the way Figure 6 does:
+               one colour per term, and a colour change marks where two logs diverge. */
+            --term-1: #2f6f9f;
+            --term-2: #46865c;
+            --term-3: #9a7b33;
+            --term-4: #8b5a8c;
+            --term-5: #a1603c;
+            --term-6: #3f7f86;
+        }
+
+        body { font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        .tnum { font-family: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace; font-variant-numeric: tabular-nums; }
+        .eyebrow { font-size: .68rem; letter-spacing: .06em; text-transform: uppercase; color: hsl(var(--bc) / .5); }
+
+        /* Server cards: neutral tile, one colour accent for the role. */
+        .node {
+            background: hsl(var(--b1)); border: 1px solid hsl(var(--bc) / .12);
+            border-left: 3px solid var(--accent); border-radius: .375rem; padding: .85rem 1rem;
+        }
+        .node--offline { opacity: .55; }
+        .node__role { font-size: .68rem; letter-spacing: .05em; text-transform: uppercase; color: var(--accent); font-weight: 600; }
+        .node__id { font-size: 1.25rem; line-height: 1; font-weight: 600; margin-top: .3rem; }
+
+        /* The log matrix: one row per server, one cell per index. */
+        .matrix { border-collapse: separate; border-spacing: 2px; }
+        .matrix th { font-weight: 500; font-size: .7rem; color: hsl(var(--bc) / .5); padding: 0 .5rem 0 0; text-align: right; white-space: nowrap; }
+        .matrix td { padding: 0; }
+        .cell {
+            width: 1.7rem; height: 1.5rem; border-radius: 2px; display: flex; align-items: center; justify-content: center;
+            font-size: .65rem; color: #fff; font-variant-numeric: tabular-nums;
+        }
+        .cell--empty { background: hsl(var(--bc) / .07); }
+        .cell--snapshot { background: hsl(var(--bc) / .18); color: hsl(var(--bc) / .5); }
+        .cell--uncommitted { opacity: .45; }
+        .cell--noop { outline: 1px dashed hsl(var(--bc) / .35); outline-offset: -3px; }
+
+        .legend { display: flex; gap: 1.1rem; flex-wrap: wrap; }
+        .legend span { display: inline-flex; align-items: center; gap: .4rem; font-size: .7rem; color: hsl(var(--bc) / .6); }
+        .legend i { width: .6rem; height: .6rem; border-radius: 2px; display: inline-block; }
+
+        .prose :where(code):not(:where([class~="not-prose"] *)) { font-family: ui-monospace, Consolas, monospace; }
+    </style>
+</head>
+<body class="bg-base-300 text-base-content">
+    <div class="drawer lg:drawer-open">
+        <input id="sidenav" type="checkbox" class="drawer-toggle" />
+
+        <div class="drawer-content flex flex-col min-h-screen">
+            <header class="h-14 flex items-center gap-3 px-4 sm:px-6 border-b border-base-content/10 bg-base-200 sticky top-0 z-10">
+                <label for="sidenav" class="btn btn-ghost btn-sm btn-square lg:hidden" aria-label="Toggle navigation">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+                </label>
+                <div class="text-sm">
+                    <span class="text-base-content/40">Console</span>
+                    <span class="text-base-content/25 px-1">/</span>
+                    <span class="text-base-content/80">@ViewData["Title"]</span>
+                </div>
+                <div class="ml-auto flex items-center gap-3">
+                    <span id="pulse" class="text-xs text-base-content/40">connecting…</span>
+                </div>
+            </header>
+
+            <main class="flex-1 w-full max-w-[1400px] mx-auto px-4 sm:px-8 py-7">
+                @RenderBody()
+            </main>
+        </div>
+
+        <div class="drawer-side z-20">
+            <label for="sidenav" class="drawer-overlay" aria-label="Close navigation"></label>
+            <aside class="w-64 min-h-screen bg-base-200 border-r border-base-content/10 flex flex-col">
+                <div class="h-14 flex items-center px-5 border-b border-base-content/10">
+                    <div class="leading-tight">
+                        <div class="text-sm font-semibold">Raft</div>
+                        <div class="text-[.6rem] uppercase tracking-[.14em] text-base-content/40">Console</div>
+                    </div>
+                </div>
+
+                <nav class="flex-1 p-3">
+                    <p class="eyebrow px-3 mb-2">Cluster</p>
+                    <ul class="space-y-1">
+                        <li><a href="/" class="block px-3 py-2 rounded-md text-sm transition-colors @NavItem("/")">Overview</a></li>
+                    </ul>
+                </nav>
+
+                <div class="p-4 border-t border-base-content/10 text-xs">
+                    <a href="https://dvdcst.dev" target="_blank" rel="noreferrer" class="text-base-content/40 hover:text-base-content/70">by dvdcst.dev</a>
+                </div>
+            </aside>
+        </div>
+    </div>
+
+    @await RenderSectionAsync("Scripts", required: false)
+</body>
+</html>
+
+@functions {
+    string NavItem(string path)
+    {
+        var current = Context.Request.Path.Value ?? "/";
+        var active = path == "/" ? current == "/" : current.StartsWith(path, StringComparison.OrdinalIgnoreCase);
+        return active
+            ? "bg-primary/15 text-primary font-medium"
+            : "text-base-content/60 hover:bg-base-100 hover:text-base-content";
+    }
+}

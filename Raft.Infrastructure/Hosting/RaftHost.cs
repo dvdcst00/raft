@@ -1,3 +1,4 @@
+using Raft.Consensus.Abstractions;
 using Raft.Consensus.Configuration;
 using Raft.Consensus.Messages;
 using Raft.Consensus.Node;
@@ -29,6 +30,7 @@ namespace Raft.Infrastructure.Hosting;
 public sealed class RaftHost : IDisposable
 {
     private readonly RaftNode _node;
+    private readonly IRaftStorage _storage;
     private readonly IRaftTransport _transport;
     private readonly RaftOptions _options;
     private readonly ILogger<RaftHost> _logger;
@@ -38,13 +40,20 @@ public sealed class RaftHost : IDisposable
     private (RaftRole Role, long Term) _announced = (RaftRole.Follower, 0);
 
     /// <summary>Creates a host around a node and the transport it reaches its peers through.</summary>
-    public RaftHost(RaftNode node, IRaftTransport transport, IOptions<RaftOptions> options, ILogger<RaftHost> logger)
+    public RaftHost(
+        RaftNode node,
+        IRaftStorage storage,
+        IRaftTransport transport,
+        IOptions<RaftOptions> options,
+        ILogger<RaftHost> logger)
     {
         ArgumentNullException.ThrowIfNull(node);
+        ArgumentNullException.ThrowIfNull(storage);
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(options);
 
         _node = node;
+        _storage = storage;
         _transport = transport;
         _options = options.Value;
         _logger = logger;
@@ -63,6 +72,23 @@ public sealed class RaftHost : IDisposable
         try
         {
             return _node.Describe();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Reads a window of this server's log, for an operator looking at what is actually stored.
+    /// Taken under the same lock as everything else, so it never catches a half applied truncation.
+    /// </summary>
+    public async Task<IReadOnlyList<LogEntry>> ReadLogAsync(long fromIndex, int count, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return _storage.Read(Math.Max(fromIndex, _storage.SnapshotIndex + 1), count);
         }
         finally
         {
