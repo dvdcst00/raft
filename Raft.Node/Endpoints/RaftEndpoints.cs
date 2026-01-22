@@ -65,9 +65,21 @@ public static class RaftEndpoints
         return builder;
     }
 
-    private static async Task<IResult> Deliver<TMessage>(TMessage message, RaftHost host, CancellationToken cancellationToken)
+    private static async Task<IResult> Deliver<TMessage>(
+        TMessage message,
+        RaftHost host,
+        FaultInjector faults,
+        CancellationToken cancellationToken)
         where TMessage : RaftMessage
     {
+        // A partition has to bite in both directions, so the receiving end drops it too. Answering
+        // 202 rather than an error is deliberate: a partitioned sender learns nothing, which is
+        // exactly the condition Raft is written to survive.
+        if (!faults.CanReach(message.From))
+        {
+            return Results.Accepted();
+        }
+
         await host.DeliverAsync(message, cancellationToken);
         return Results.Accepted();
     }

@@ -36,6 +36,7 @@ app.UseSwaggerUI();
 
 app.MapRaftEndpoints();
 app.MapKeyValueEndpoints();
+app.MapAdminEndpoints();
 
 app.Run();
 

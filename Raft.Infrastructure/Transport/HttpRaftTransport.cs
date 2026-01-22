@@ -3,6 +3,7 @@ using System.Text.Json;
 
 using Raft.Consensus.Messages;
 using Raft.Infrastructure.Configuration;
+using Raft.Infrastructure.Hosting;
 
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -31,15 +32,18 @@ public sealed class HttpRaftTransport : IRaftTransport, IDisposable
     private static readonly JsonSerializerOptions Format = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     private readonly ClusterOptions _cluster;
+    private readonly FaultInjector _faults;
     private readonly ILogger<HttpRaftTransport> _logger;
     private readonly HttpClient _client;
 
     /// <summary>Creates a transport for the cluster described by <paramref name="cluster"/>.</summary>
-    public HttpRaftTransport(IOptions<ClusterOptions> cluster, ILogger<HttpRaftTransport> logger)
+    public HttpRaftTransport(IOptions<ClusterOptions> cluster, FaultInjector faults, ILogger<HttpRaftTransport> logger)
     {
         ArgumentNullException.ThrowIfNull(cluster);
+        ArgumentNullException.ThrowIfNull(faults);
 
         _cluster = cluster.Value;
+        _faults = faults;
         _logger = logger;
         _client = new HttpClient { Timeout = _cluster.SendTimeout };
     }
@@ -48,6 +52,18 @@ public sealed class HttpRaftTransport : IRaftTransport, IDisposable
     public async Task SendAsync(RaftMessage message, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(message);
+
+        if (!_faults.CanReach(message.To))
+        {
+            // Injected partition. Dropping silently is the point: a partitioned sender gets no
+            // error, which is exactly why Raft cannot tell a partition from a slow peer.
+            return;
+        }
+
+        if (_faults.AddedLatency > TimeSpan.Zero)
+        {
+            await Task.Delay(_faults.AddedLatency, cancellationToken).ConfigureAwait(false);
+        }
 
         if (_cluster.AddressOf(message.To) is not { } address)
         {

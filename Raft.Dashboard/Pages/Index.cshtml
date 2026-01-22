@@ -17,6 +17,22 @@
 <section class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-7" id="summary"></section>
 
 <section class="mb-7">
+    <div class="bg-base-100 border border-base-content/10 rounded-md p-4">
+        <div class="flex flex-wrap items-center gap-3">
+            <div>
+                <div class="eyebrow">Break it on purpose</div>
+                <p class="text-xs text-base-content/50 mt-1 max-w-xl">
+                    Splitting the cluster cuts the link in both directions. The side with a majority
+                    keeps committing; the other elects candidates that can never win, and its term
+                    climbs while its commit index does not.
+                </p>
+            </div>
+            <div class="ml-auto flex flex-wrap items-center gap-2" id="controls"></div>
+        </div>
+    </div>
+</section>
+
+<section class="mb-7">
     <div class="flex items-baseline justify-between mb-3">
         <h2 class="text-sm font-semibold">Servers</h2>
         <span class="eyebrow" id="observed"></span>
@@ -50,6 +66,49 @@ const TERM_COLOURS = 6;
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const termColour = term => `var(--term-${((term - 1) % TERM_COLOURS) + 1})`;
 const roleColour = node => node.online ? `var(--role-${node.role.toLowerCase()})` : 'var(--role-offline)';
+
+async function request(method, url, body) {
+    await fetch(url, {
+        method,
+        headers: body ? { 'content-type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+    });
+    refresh();
+}
+
+const post = (url, body) => request('POST', url, body);
+
+function button(label, onClick) {
+    const node = el('button', 'btn btn-xs btn-ghost border border-base-content/15 font-normal', label);
+    node.addEventListener('click', onClick);
+    return node;
+}
+
+function renderControls(view) {
+    const target = document.getElementById('controls');
+    target.replaceChildren();
+
+    const ids = view.nodes.map(n => n.nodeId);
+    const minority = ids.slice(0, Math.floor(ids.length / 2));
+
+    target.append(button(`split ${minority.join('+')} off`, () => post('/api/faults/split', { side: minority })));
+
+    const leader = view.leaders[0];
+    if (leader) {
+        target.append(button(`isolate the leader (${leader.nodeId})`, () => post(`/api/faults/${leader.nodeId}/isolate`)));
+    }
+
+    target.append(button('add 200ms everywhere', () => Promise.all(
+        ids.map(id => fetch(`/api/faults/${id}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ addedLatencyMs: 200 }),
+        })))));
+
+    const heal = el('button', 'btn btn-xs btn-primary font-normal', 'heal everything');
+    heal.addEventListener('click', () => request('DELETE', '/api/faults'));
+    target.append(heal);
+}
 
 function tile(label, value, note) {
     const box = el('div', 'bg-base-100 border border-base-content/10 rounded-md px-4 py-3');
@@ -97,6 +156,25 @@ function renderNodes(view) {
             fact('address', node.address.replace(/^https?:\/\//, ''));
         }
         card.append(facts);
+
+        if (node.faults && (node.faults.frozen || node.faults.blocked.length > 0 || node.faults.addedLatencyMs > 0)) {
+            const banner = el('div', 'mt-3 text-xs rounded-sm px-2 py-1 bg-warning/15 text-warning');
+            const notes = [];
+            if (node.faults.frozen) notes.push('stalled');
+            if (node.faults.blocked.length > 0) notes.push(`cut off from ${node.faults.blocked.join(', ')}`);
+            if (node.faults.addedLatencyMs > 0) notes.push(`+${node.faults.addedLatencyMs}ms`);
+            banner.textContent = notes.join(' · ');
+            card.append(banner);
+        }
+
+        if (node.online) {
+            const actions = el('div', 'flex flex-wrap gap-1 mt-3');
+            const frozen = node.faults?.frozen === true;
+            actions.append(button(frozen ? 'resume' : 'stall', () => post(`/api/faults/${node.nodeId}`, { frozen: !frozen })));
+            actions.append(button('isolate', () => post(`/api/faults/${node.nodeId}/isolate`)));
+            actions.append(button('reconnect', () => request('DELETE', `/api/faults/${node.nodeId}`)));
+            card.append(actions);
+        }
 
         if (node.followers.length > 0) {
             card.append(el('div', 'eyebrow mt-4 mb-1', 'replication'));
@@ -183,6 +261,7 @@ async function refresh() {
         const view = await response.json();
 
         renderSummary(view);
+        renderControls(view);
         renderNodes(view);
         renderMatrix(view);
 

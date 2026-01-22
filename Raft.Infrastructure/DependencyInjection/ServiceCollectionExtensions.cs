@@ -49,6 +49,7 @@ public static class ServiceCollectionExtensions
             new FileRaftStorage(provider.GetRequiredService<IOptions<ClusterOptions>>().Value.DataDirectory));
         services.AddSingleton<IRaftStorage>(provider => provider.GetRequiredService<FileRaftStorage>());
 
+        services.AddSingleton<FaultInjector>();
         services.AddSingleton<IRaftTransport, HttpRaftTransport>();
 
         services.AddSingleton(provider => new RaftNode(

@@ -16,14 +16,17 @@ namespace Raft.Infrastructure.Hosting;
 public sealed class RaftTickService : BackgroundService
 {
     private readonly RaftHost _host;
+    private readonly FaultInjector _faults;
     private readonly ILogger<RaftTickService> _logger;
 
     /// <summary>Creates the service around the host it drives.</summary>
-    public RaftTickService(RaftHost host, ILogger<RaftTickService> logger)
+    public RaftTickService(RaftHost host, FaultInjector faults, ILogger<RaftTickService> logger)
     {
         ArgumentNullException.ThrowIfNull(host);
+        ArgumentNullException.ThrowIfNull(faults);
 
         _host = host;
+        _faults = faults;
         _logger = logger;
     }
 
@@ -36,6 +39,14 @@ public sealed class RaftTickService : BackgroundService
 
         while (await ticker.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
         {
+            if (_faults.Frozen)
+            {
+                // A frozen server keeps everything it holds but stops making progress, so its
+                // election timer does not advance either. To the rest of the cluster it is simply
+                // silent, which is the same thing a crashed one looks like.
+                continue;
+            }
+
             try
             {
                 await _host.TickAsync(stoppingToken).ConfigureAwait(false);
