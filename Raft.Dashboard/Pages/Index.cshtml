@@ -127,7 +127,13 @@ function renderSummary(view) {
     const online = view.nodes.filter(n => n.online).length;
 
     target.append(tile('Leader', leaderLabel, leaders.length > 1 ? 'two servers claim it; only the newer term can commit' : 'the only server that accepts writes'));
-    target.append(tile('Term', view.term, 'a new term means an election happened'));
+    // The highest term in the cluster is not always the leader's: a cut off server keeps timing
+    // out and raising its own, and saying so is more useful than hiding it behind a maximum.
+    const leaderTerm = view.leaders.length === 1 ? view.leaders[0].term : view.term;
+    const ahead = view.nodes.filter(n => n.online && n.term > leaderTerm).map(n => n.nodeId);
+    target.append(tile('Term', leaderTerm, ahead.length > 0
+        ? `${ahead.join(', ')} ${ahead.length === 1 ? 'is' : 'are'} at ${view.term} with no leader to follow`
+        : 'a new term means an election happened'));
     target.append(tile('Committed', view.commitIndex, `of ${view.lastLogIndex} entries in the longest log`));
     target.append(tile('Reachable', `${online} / ${view.nodes.length}`, view.hasQuorum ? `quorum of ${view.quorum} is met` : `below the quorum of ${view.quorum}; no writes can commit`));
 }
