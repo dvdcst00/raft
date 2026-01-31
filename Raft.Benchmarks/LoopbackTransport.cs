@@ -1,0 +1,51 @@
+using Raft.Consensus.Messages;
+using Raft.Infrastructure.Hosting;
+using Raft.Infrastructure.Transport;
+
+namespace Raft.Benchmarks;
+
+/// <summary>
+/// Delivers messages straight to another host in the same process, with no serialization and no
+/// sockets.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The point is to take the network out of the measurement. What is left is what consensus itself
+/// costs: the fsyncs, the lock, the majority wait and the scheduling. Add a real network back and
+/// the numbers get worse in a way that says more about the link than about the algorithm.
+/// </para>
+/// <para>
+/// Delivery is dispatched to the thread pool rather than awaited inline. That keeps the semantics
+/// the same as the HTTP transport, where the sender never learns whether the message arrived, and
+/// it stops a sender from recursing into the receiver's lock and back into its own.
+/// </para>
+/// </remarks>
+public sealed class LoopbackTransport : IRaftTransport
+{
+    private readonly Dictionary<string, RaftHost> _hosts = new(StringComparer.Ordinal);
+    private long _sent;
+
+    /// <summary>How many messages have been handed to this transport.</summary>
+    public long Sent => Interlocked.Read(ref _sent);
+
+    /// <summary>Registers a host so peers can reach it.</summary>
+    public void Register(RaftHost host)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        _hosts[host.NodeId] = host;
+    }
+
+    /// <inheritdoc />
+    public Task SendAsync(RaftMessage message, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        Interlocked.Increment(ref _sent);
+
+        if (_hosts.TryGetValue(message.To, out var target))
+        {
+            _ = Task.Run(() => target.DeliverAsync(message, cancellationToken), CancellationToken.None);
+        }
+
+        return Task.CompletedTask;
+    }
+}
