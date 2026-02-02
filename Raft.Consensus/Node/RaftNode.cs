@@ -210,8 +210,16 @@ public sealed class RaftNode
         var index = _storage.LastIndex + 1;
         _storage.Append([LogEntry.ForCommand(index, _currentTerm, command)]);
 
-        BroadcastAppendEntries(output);
-        _heartbeatElapsed = 0;
+        // Only followers with nothing outstanding are woken. The rest pick this entry up in the
+        // reply they are already going to send, which is what turns a burst of proposals into one
+        // AppendEntries instead of one per proposal.
+        foreach (var (peer, progress) in _peers)
+        {
+            if (!progress.HasAppendInFlight)
+            {
+                SendAppendEntries(peer, progress, output);
+            }
+        }
 
         // A single server cluster is its own majority, so the entry is committed already.
         MaybeAdvanceCommit(output);
@@ -425,6 +433,9 @@ public sealed class RaftNode
             return;
         }
 
+        // Whatever it says, the follower has answered, so the pipe to it is free again.
+        progress.HasAppendInFlight = false;
+
         if (reply.Success)
         {
             // The follower reports the index it reached rather than letting us infer it, so a
@@ -556,6 +567,9 @@ public sealed class RaftNode
     {
         foreach (var (peer, progress) in _peers)
         {
+            // The heartbeat is also the recovery path for the flow control above: a request or a
+            // reply that was lost would otherwise leave a follower marked busy forever.
+            progress.HasAppendInFlight = false;
             SendAppendEntries(peer, progress, output);
         }
     }
@@ -573,6 +587,10 @@ public sealed class RaftNode
         }
 
         var entries = _storage.Read(progress.NextIndex, _options.MaxEntriesPerAppend);
+
+        // A heartbeat carries no entries and needs no flow control; only a real batch does.
+        progress.HasAppendInFlight = entries.Count > 0;
+
         output.Send(new AppendEntriesRequest(
             _options.NodeId, peer, _currentTerm, prevIndex, prevTerm, entries, _commitIndex));
     }
@@ -742,6 +760,14 @@ public sealed class RaftNode
 
         public long MatchIndex { get; set; }
 
+        /// <summary>
+        /// True while an AppendEntries carrying entries is outstanding to this follower. New
+        /// proposals do not send again while it is set: they accumulate in the log and ride along
+        /// with the next send. Without it, a leader under load sends one message per proposal per
+        /// follower and spends its time on redundant round trips rather than on committing.
+        /// </summary>
+        public bool HasAppendInFlight { get; set; }
+
         /// <summary>Index of the snapshot currently being transferred, or 0 when none is.</summary>
         public long SnapshotInFlight { get; set; }
 
@@ -752,6 +778,7 @@ public sealed class RaftNode
         {
             NextIndex = nextIndex;
             MatchIndex = 0;
+            HasAppendInFlight = false;
             ClearSnapshot();
         }
 

@@ -34,6 +34,9 @@ public sealed class BenchmarkCluster : IAsyncDisposable
     /// <summary>How many messages the cluster has sent since it started.</summary>
     public long MessagesSent => _transport.Sent;
 
+    /// <summary>Mean number of entries carried by an AppendEntries that carried any.</summary>
+    public double EntriesPerAppend => _transport.EntriesPerAppend;
+
     /// <summary>
     /// Starts a cluster of <paramref name="nodeCount"/> servers and waits for one of them to win an
     /// election.

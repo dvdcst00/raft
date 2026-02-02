@@ -192,6 +192,69 @@ public sealed class LogReplicationTests
     }
 
     [Fact]
+    public void ABurstOfProposalsSendsOneAppendPerFollower_NotOnePerProposal()
+    {
+        // Flow control, and the reason for it: without this a leader under load sends one message
+        // per proposal per follower, and spends its round trips re-sending overlapping batches
+        // instead of committing. The entries still go out; they ride along with the next send.
+        var cluster = Elect(leaderLog: [], followerLog: []);
+        FreeThePipe(cluster);
+
+        var sends = 0;
+        for (var write = 0; write < 20; write++)
+        {
+            var result = cluster.Leader.Propose(KeyValueCommand.Set($"k{write}", "v").Serialize());
+            sends += result.Output.Messages.OfType<AppendEntriesRequest>().Count(m => m.To == "F");
+        }
+
+        Assert.Equal(1, sends);
+        Assert.Equal(21, cluster.LeaderStorage.LastIndex);
+    }
+
+    [Fact]
+    public void TheNextAppendCarriesEverythingThatAccumulatedWhileOneWasInFlight()
+    {
+        var cluster = Elect(leaderLog: [], followerLog: []);
+        FreeThePipe(cluster);
+        var first = cluster.Leader.Propose(KeyValueCommand.Set("k0", "v").Serialize());
+        var inFlight = first.Output.Messages.OfType<AppendEntriesRequest>().Single(m => m.To == "F");
+
+        for (var write = 1; write < 5; write++)
+        {
+            cluster.Leader.Propose(KeyValueCommand.Set($"k{write}", "v").Serialize());
+        }
+
+        // The follower answers the one request it was sent, and the leader immediately follows up
+        // with a single batch holding everything proposed since.
+        var followUp = cluster.Leader
+            .Receive(Ack("F", cluster.Leader.CurrentTerm, inFlight.PrevLogIndex + inFlight.Entries.Count))
+            .Messages.OfType<AppendEntriesRequest>()
+            .Single(m => m.To == "F");
+
+        Assert.Equal(4, followUp.Entries.Count);
+        Assert.Equal(cluster.LeaderStorage.LastIndex, followUp.Entries[^1].Index);
+    }
+
+    [Fact]
+    public void AHeartbeatFreesAFollowerWhoseReplyWasLost()
+    {
+        // The flag is cleared by a reply, so a lost request or reply would strand a follower. The
+        // heartbeat is the recovery path, and it has to be, or one dropped packet would stall
+        // replication to that server until the next election.
+        var cluster = Elect(leaderLog: [], followerLog: []);
+        cluster.Leader.Propose(KeyValueCommand.Set("k0", "v").Serialize());
+
+        var resent = 0;
+        for (var tick = 0; tick < 20 && resent == 0; tick++)
+        {
+            resent += cluster.Leader.Tick().Messages.OfType<AppendEntriesRequest>()
+                .Count(m => m.To == "F" && m.Entries.Count > 0);
+        }
+
+        Assert.Equal(1, resent);
+    }
+
+    [Fact]
     public void AFollowerRefusesToProposeAndPointsAtTheLeader()
     {
         var cluster = Elect(leaderLog: [], followerLog: []);
@@ -245,6 +308,13 @@ public sealed class LogReplicationTests
 
     private static AppendEntriesReply Ack(string from, long term, long matchIndex) =>
         new(from, "L", term, true, matchIndex, 0, 0);
+
+    /// <summary>
+    /// Has the follower acknowledge the blank entry a new leader appends, which is the append that
+    /// is already outstanding the moment an election ends.
+    /// </summary>
+    private static void FreeThePipe(Cluster cluster) =>
+        cluster.Leader.Receive(Ack("F", cluster.Leader.CurrentTerm, cluster.LeaderStorage.LastIndex));
 
     /// <summary>
     /// A leader elected for the term after <paramref name="leaderLog"/> ends, and one follower whose

@@ -17,40 +17,64 @@ using Raft.Infrastructure.Hosting;
 //   3. What does batching buy? A leader with many writes in flight fills one AppendEntries instead
 //      of sending many, which is where the throughput comes from.
 
-const int Writes = 4_000;
-const int Concurrency = 64;
+const int Writes = 20_000;
 
-Console.WriteLine($"{Writes:N0} writes per run, {Concurrency} in flight at a time.");
+Console.WriteLine($"{Writes:N0} writes per run.");
 Console.WriteLine();
 
-Console.WriteLine("Cluster size, in memory log");
-Console.WriteLine("| Servers | Commits/s | p50 ms | p95 ms | p99 ms | Messages/commit |");
-Console.WriteLine("| ------- | --------- | ------ | ------ | ------ | --------------- |");
+// One writer at a time. Nothing can batch, so every write pays a full majority round trip and the
+// number on the right is what consensus actually costs per operation.
+Console.WriteLine("Cost of a majority: one writer at a time");
+Console.WriteLine("| Servers | Commits/s | p50 ms | p95 ms | p99 ms | Msgs/commit | Entries/append |");
+Console.WriteLine("| ------- | --------- | ------ | ------ | ------ | ----------- | -------------- |");
 
 foreach (var nodes in (int[])[1, 3, 5])
 {
-    await RunAsync($"| {nodes,7} ", nodes, durable: false, batchSize: 64);
+    await RunAsync($"| {nodes,7} ", nodes, durable: false, batchSize: 64, concurrency: 1);
 }
 
+// Sixty four writers. The leader now has work waiting every time it sends, so one AppendEntries
+// carries many entries and the majority round trip is amortised across all of them.
+Console.WriteLine();
+Console.WriteLine("Under load: 64 writers in flight");
+Console.WriteLine("| Servers | Commits/s | p50 ms | p95 ms | p99 ms | Msgs/commit | Entries/append |");
+Console.WriteLine("| ------- | --------- | ------ | ------ | ------ | ----------- | -------------- |");
+
+foreach (var nodes in (int[])[1, 3, 5])
+{
+    await RunAsync($"| {nodes,7} ", nodes, durable: false, batchSize: 64, concurrency: 64);
+}
+
+// What durability costs. An fsync on the critical path is the largest single term in a committed
+// write, and it is not optional: the paper requires the log to be durable before the server replies.
 Console.WriteLine();
 Console.WriteLine("Durability, three servers");
-Console.WriteLine("| Log      | Commits/s | p50 ms | p95 ms | p99 ms | Messages/commit |");
-Console.WriteLine("| -------- | --------- | ------ | ------ | ------ | --------------- |");
+Console.WriteLine("| Log      | Writers | Commits/s | p50 ms | p95 ms | p99 ms | Entries/append |");
+Console.WriteLine("| -------- | ------- | --------- | ------ | ------ | ------ | -------------- |");
 
-await RunAsync("| memory   ", 3, durable: false, batchSize: 64);
-await RunAsync("| on disk  ", 3, durable: true, batchSize: 64);
+await RunAsync("| memory   |       1 ", 3, durable: false, batchSize: 64, concurrency: 1, showMessages: false);
+await RunAsync("| on disk  |       1 ", 3, durable: true, batchSize: 64, concurrency: 1, showMessages: false);
+await RunAsync("| memory   |      64 ", 3, durable: false, batchSize: 64, concurrency: 64, showMessages: false);
+await RunAsync("| on disk  |      64 ", 3, durable: true, batchSize: 64, concurrency: 64, showMessages: false);
 
+// And what the batch ceiling is worth, with the same load offered each time.
 Console.WriteLine();
-Console.WriteLine("Batching, five servers, in memory log");
-Console.WriteLine("| Batch | Commits/s | p50 ms | p95 ms | p99 ms | Messages/commit |");
-Console.WriteLine("| ----- | --------- | ------ | ------ | ------ | --------------- |");
+Console.WriteLine("Batch ceiling, five servers, 64 writers");
+Console.WriteLine("| Batch | Commits/s | p50 ms | p95 ms | p99 ms | Msgs/commit | Entries/append |");
+Console.WriteLine("| ----- | --------- | ------ | ------ | ------ | ----------- | -------------- |");
 
 foreach (var batch in (int[])[1, 16, 256])
 {
-    await RunAsync($"| {batch,5} ", 5, durable: false, batchSize: batch);
+    await RunAsync($"| {batch,5} ", 5, durable: false, batchSize: batch, concurrency: 64);
 }
 
-static async Task RunAsync(string label, int nodes, bool durable, int batchSize)
+static async Task RunAsync(
+    string label,
+    int nodes,
+    bool durable,
+    int batchSize,
+    int concurrency,
+    bool showMessages = true)
 {
     await using var cluster = await BenchmarkCluster.StartAsync(nodes, durable, batchSize);
 
@@ -58,26 +82,31 @@ static async Task RunAsync(string label, int nodes, bool durable, int batchSize)
         ?? throw new InvalidOperationException("The leader stood down before the run started.");
 
     // A short warm up, so the first samples are not measuring the JIT.
-    await DriveAsync(leader, 200, Concurrency);
+    await DriveAsync(leader, 200, concurrency);
 
     var before = cluster.MessagesSent;
     var clock = Stopwatch.StartNew();
-    var latencies = await DriveAsync(leader, Writes, Concurrency);
+    var latencies = await DriveAsync(leader, Writes, concurrency);
     clock.Stop();
 
     var stats = LatencyStats.From(latencies);
     var rate = latencies.Count / clock.Elapsed.TotalSeconds;
     var perCommit = latencies.Count > 0 ? (double)(cluster.MessagesSent - before) / latencies.Count : 0;
 
+    var messages = showMessages
+        ? string.Format(CultureInfo.InvariantCulture, " {0,11:N1} |", perCommit)
+        : string.Empty;
+
     Console.WriteLine(string.Format(
         CultureInfo.InvariantCulture,
-        "{0}| {1,9:N0} | {2,6:N2} | {3,6:N2} | {4,6:N2} | {5,15:N1} |",
+        "{0}| {1,9:N0} | {2,6:N2} | {3,6:N2} | {4,6:N2} |{5} {6,14:N1} |",
         label,
         rate,
         stats.P50Ms,
         stats.P95Ms,
         stats.P99Ms,
-        perCommit));
+        messages,
+        cluster.EntriesPerAppend));
 }
 
 // Keeps a fixed number of writes in flight and records how long each one took to commit and apply.
