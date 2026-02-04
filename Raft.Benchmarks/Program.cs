@@ -57,15 +57,19 @@ await RunAsync("| on disk  |       1 ", 3, durable: true, batchSize: 64, concurr
 await RunAsync("| memory   |      64 ", 3, durable: false, batchSize: 64, concurrency: 64, showMessages: false);
 await RunAsync("| on disk  |      64 ", 3, durable: true, batchSize: 64, concurrency: 64, showMessages: false);
 
-// And what the batch ceiling is worth, with the same load offered each time.
+// And what the batch ceiling is worth, with the same load offered each time. Fewer writes here,
+// because a ceiling of one entry per message is slow enough that twenty thousand of them would
+// dominate the runtime of the whole harness, which is itself the finding.
+const int BatchWrites = 2_000;
+
 Console.WriteLine();
-Console.WriteLine("Batch ceiling, five servers, 64 writers");
+Console.WriteLine($"Batch ceiling, five servers, 64 writers, {BatchWrites:N0} writes");
 Console.WriteLine("| Batch | Commits/s | p50 ms | p95 ms | p99 ms | Msgs/commit | Entries/append |");
 Console.WriteLine("| ----- | --------- | ------ | ------ | ------ | ----------- | -------------- |");
 
 foreach (var batch in (int[])[1, 16, 256])
 {
-    await RunAsync($"| {batch,5} ", 5, durable: false, batchSize: batch, concurrency: 64);
+    await RunAsync($"| {batch,5} ", 5, durable: false, batchSize: batch, concurrency: 64, writes: BatchWrites);
 }
 
 static async Task RunAsync(
@@ -74,7 +78,8 @@ static async Task RunAsync(
     bool durable,
     int batchSize,
     int concurrency,
-    bool showMessages = true)
+    bool showMessages = true,
+    int writes = Writes)
 {
     await using var cluster = await BenchmarkCluster.StartAsync(nodes, durable, batchSize);
 
@@ -86,7 +91,7 @@ static async Task RunAsync(
 
     var before = cluster.MessagesSent;
     var clock = Stopwatch.StartNew();
-    var latencies = await DriveAsync(leader, Writes, concurrency);
+    var latencies = await DriveAsync(leader, writes, concurrency);
     clock.Stop();
 
     var stats = LatencyStats.From(latencies);
