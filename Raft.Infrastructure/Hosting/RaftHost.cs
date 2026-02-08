@@ -31,6 +31,7 @@ public sealed class RaftHost : IDisposable
 {
     private readonly RaftNode _node;
     private readonly IRaftStorage _storage;
+    private readonly IStateMachine _stateMachine;
     private readonly IRaftTransport _transport;
     private readonly RaftOptions _options;
     private readonly ILogger<RaftHost> _logger;
@@ -43,17 +44,20 @@ public sealed class RaftHost : IDisposable
     public RaftHost(
         RaftNode node,
         IRaftStorage storage,
+        IStateMachine stateMachine,
         IRaftTransport transport,
         IOptions<RaftOptions> options,
         ILogger<RaftHost> logger)
     {
         ArgumentNullException.ThrowIfNull(node);
         ArgumentNullException.ThrowIfNull(storage);
+        ArgumentNullException.ThrowIfNull(stateMachine);
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(options);
 
         _node = node;
         _storage = storage;
+        _stateMachine = stateMachine;
         _transport = transport;
         _options = options.Value;
         _logger = logger;
@@ -72,6 +76,29 @@ public sealed class RaftHost : IDisposable
         try
         {
             return _node.Describe();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Runs a projection over the state machine under the same lock the algorithm uses.
+    /// </summary>
+    /// <remarks>
+    /// The lock is not optional here. A state machine is being written to by whichever thread is
+    /// applying committed entries, so reading it from a request thread without holding the lock is a
+    /// data race, and on a dictionary it is the kind that returns nonsense rather than throwing.
+    /// </remarks>
+    public async Task<T> ReadStateAsync<T>(Func<IStateMachine, T> projection, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(projection);
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return projection(_stateMachine);
         }
         finally
         {

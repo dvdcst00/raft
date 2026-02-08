@@ -82,8 +82,10 @@ public sealed class BenchmarkCluster : IAsyncDisposable
                 storage = file;
             }
 
-            var node = new RaftNode(options, storage, new KeyValueStateMachine(), new Random(id.Length + members.Length));
-            var host = new RaftHost(node, storage, cluster._transport, Options.Create(options), NullLogger<RaftHost>.Instance);
+            var machine = new KeyValueStateMachine();
+            var node = new RaftNode(options, storage, machine, new Random(id.Length + members.Length));
+            var host = new RaftHost(
+                node, storage, machine, cluster._transport, Options.Create(options), NullLogger<RaftHost>.Instance);
 
             cluster._hosts.Add(host);
             cluster._disposables.Add(host);

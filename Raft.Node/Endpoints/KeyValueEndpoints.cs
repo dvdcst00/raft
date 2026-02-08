@@ -48,7 +48,6 @@ public static class KeyValueEndpoints
         bool? linearizable,
         HttpContext context,
         RaftHost host,
-        KeyValueStateMachine store,
         IOptions<ClusterOptions> cluster,
         CancellationToken cancellationToken)
     {
@@ -61,8 +60,13 @@ public static class KeyValueEndpoints
         if (linearizable is not true)
         {
             // A local read. Cheap, and correct as long as this server really is still the leader,
-            // which is exactly the assumption a partition can invalidate without warning.
-            return Results.Ok(new KeyValueResponse(key, store.Read(key), 0, Linearizable: false));
+            // which is exactly the assumption a partition can invalidate without warning. It still
+            // goes through the host, because the state machine is being written to by whichever
+            // thread is applying entries.
+            var value = await host.ReadStateAsync(
+                machine => ((KeyValueStateMachine)machine).Read(key), cancellationToken);
+
+            return Results.Ok(new KeyValueResponse(key, value, 0, Linearizable: false));
         }
 
         return await ProposeAsync(KeyValueCommand.Get(key), key, context, host, cluster, cancellationToken);
