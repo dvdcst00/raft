@@ -1,0 +1,10 @@
+- name: Getting started
+  href: getting-started.md
+- name: The consensus core
+  href: consensus.md
+- name: Simulating a cluster
+  href: simulation.md
+- name: Design notes
+  href: design.md
+- name: HTTP API
+  href: api.md

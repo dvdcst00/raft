@@ -1,0 +1,124 @@
+/*
+ * Raft docs skin. Layered on top of the docfx modern theme so the documentation reads in the
+ * same identity as the landing page: paper background, near black ink, one retro hyperlink blue,
+ * Space Mono for headings and code, IBM Plex Sans for body copy.
+ */
+@import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap');
+
+:root,
+[data-bs-theme="light"] {
+  --bs-body-bg: #fbfbf8;
+  --bs-body-color: #24241f;
+  --bs-emphasis-color: #141414;
+  --bs-emphasis-color-rgb: 20, 20, 20;
+  --bs-heading-color: #141414;
+  --bs-link-color: #2323cc;
+  --bs-link-color-rgb: 35, 35, 204;
+  --bs-link-hover-color: #17178f;
+  --bs-border-color: #e6e5df;
+  --bs-border-color-translucent: rgba(20, 20, 20, 0.1);
+  --bs-secondary-bg: #f3f2ec;
+  --bs-tertiary-bg: #efeee7;
+  --bs-primary: #2323cc;
+  --bs-primary-rgb: 35, 35, 204;
+
+  --bs-code-color: #b5581f;
+}
+
+[data-bs-theme="dark"] {
+  --bs-body-bg: #141414;
+  --bs-body-color: #d8d7cf;
+  --bs-emphasis-color: #fbfbf8;
+  --bs-emphasis-color-rgb: 251, 251, 248;
+  --bs-heading-color: #fbfbf8;
+  --bs-link-color: #9a9af6;
+  --bs-link-color-rgb: 154, 154, 246;
+  --bs-link-hover-color: #b9b9f9;
+  --bs-border-color: #2c2c28;
+  --bs-border-color-translucent: rgba(251, 251, 248, 0.1);
+  --bs-secondary-bg: #1c1c1a;
+  --bs-tertiary-bg: #201f1d;
+  --bs-primary: #7f7fff;
+  --bs-primary-rgb: 127, 127, 255;
+
+  --bs-code-color: #e0955c;
+}
+
+/* Type: mono voice for headings and code, quiet sans for body. */
+body {
+  font-family: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, h4, h5, h6,
+.navbar-brand {
+  font-family: "Space Mono", ui-monospace, monospace;
+  letter-spacing: -0.01em;
+}
+
+code, pre, kbd, samp,
+.hljs, [class^="lang-"], [class*=" lang-"] {
+  font-family: "Space Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+/* Brand reads lowercase like the landing wordmark. */
+.navbar-brand {
+  text-transform: lowercase;
+  font-weight: 700;
+}
+
+.navbar-brand > img,
+.navbar-brand > svg {
+  display: none;
+}
+
+/* Menubar: paper with a hairline, matching the landing top bar. */
+.navbar {
+  background-color: var(--bs-body-bg) !important;
+  border-bottom: 1px solid var(--bs-border-color);
+}
+
+/* Old-web signal: real underlines on prose links, with breathing room. */
+article a:not(.btn):not(.header-link):not(.no-underline) {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+article a:not(.btn):not(.header-link):hover {
+  text-decoration-thickness: 2px;
+}
+
+/* Code panels framed like a quiet app window. */
+pre {
+  background-color: #ffffff;
+  border: 1px solid var(--bs-border-color);
+  border-radius: 8px;
+}
+[data-bs-theme="dark"] pre {
+  background-color: #1b1b19;
+}
+
+/* The generated API reference leans on tables; keep them from feeling like a spreadsheet. */
+article table {
+  font-size: 0.92rem;
+}
+article table th {
+  font-family: "Space Mono", ui-monospace, monospace;
+  font-size: 0.78rem;
+  letter-spacing: 0.02em;
+  text-transform: lowercase;
+}
+
+/* Accent the active navigation entry. */
+.toc .nav > li.active > a,
+.toc a.active,
+.sidebar a.active {
+  color: var(--bs-primary);
+  font-weight: 600;
+}
+
+/* Text selection matches the landing. */
+::selection {
+  background: #2323cc;
+  color: #fbfbf8;
+}

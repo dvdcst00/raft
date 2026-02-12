@@ -1,0 +1,39 @@
+{
+  "metadata": [
+    {
+      "src": [
+        {
+          "src": "../..",
+          "files": [
+            "Raft.Domain/Raft.Domain.csproj",
+            "Raft.Consensus/Raft.Consensus.csproj",
+            "Raft.Simulation/Raft.Simulation.csproj"
+          ]
+        }
+      ],
+      "dest": "api",
+      "namespaceLayout": "nested"
+    }
+  ],
+  "build": {
+    "content": [
+      {
+        "files": [ "**/*.{md,yml}" ],
+        "exclude": [ "_site/**" ]
+      }
+    ],
+    "output": "_site",
+    "template": [ "default", "modern", "templates/raft" ],
+    "globalMetadata": {
+      "_appName": "Raft",
+      "_appTitle": "Raft docs",
+      "_appFooter": "An implementation of the Raft consensus algorithm in .NET",
+      "_enableSearch": true,
+      "_disableContribution": true,
+      "pdf": false
+    },
+    "sitemap": {
+      "baseUrl": "https://dvdcst00.github.io/raft"
+    }
+  }
+}

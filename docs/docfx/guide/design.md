@@ -164,7 +164,8 @@ This is a correctness decision rather than a compromise. The ordering the paper 
 persisting a vote before replying to the request that asked for it, only holds if nothing else is
 mutating the server at the same time. Consensus is a serial problem: the throughput comes from
 batching entries into one `AppendEntries`, not from concurrent state transitions. The benchmark table
-in the [README](../README.md) shows what batching buys and what serialization costs.
+in the [README](https://github.com/dvdcst00/raft#benchmarks) shows what batching buys and what
+serialization costs.
 
 Messages leave the lock before they are sent. Holding it across a network call would let one
 unreachable follower stall the whole server, which is the failure Raft exists to survive.
