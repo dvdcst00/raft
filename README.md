@@ -6,6 +6,9 @@ replicated key value store on top and a console that lets you break the cluster 
 The scope is closed. Sections 5 and 7 of the paper are implemented and tested against the paper's own
 figures. Everything outside them is [named rather than half built](docs/docfx/guide/design.md#what-is-deliberately-not-here).
 
+**[dvdcst00.github.io/raft](https://dvdcst00.github.io/raft)** carries the guide and the
+generated .NET API reference.
+
 ## The decision everything else follows from
 
 **The algorithm owns no threads, no clock and no sockets.**
@@ -213,6 +216,9 @@ corrupts a log on purpose and asserts the safety monitor catches it, because a c
 fail proves nothing.
 
 ## Design notes
+
+The [documentation site](https://dvdcst00.github.io/raft/) has the guide and a reference for
+every public type, generated from the XML doc comments that the build already treats as mandatory.
 
 [docs/docfx/guide/design.md](docs/docfx/guide/design.md) covers the commit rule and why it needs the leader's blank entry,
 the on disk format and how a torn write is recovered, the two kinds of read and which one can be
